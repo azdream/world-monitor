@@ -9,6 +9,7 @@ import "sebuf/http/annotations.proto";
 // is emitted into the size-budgeted public OpenAPI bundle. Query parameters
 // are the exception: tests/generated-api-description-guard.test.mjs requires
 // each one to carry a description.
+
 message DrugPipelineEntry {
   string nct_id = 1;
   string title = 2;
