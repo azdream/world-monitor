@@ -32,8 +32,13 @@ export const ACCOUNT_DELETION_REGISTRY: readonly RegistryEntry[] = [
     action: "delete",
     notes: "Billing email change cooldown",
   },
+  { target: "passReminderSends", action: "delete", notes: "Pass expiry reminder send markers" },
   { target: "notificationChannels", action: "delete", notes: "Contact endpoints" },
   { target: "alertRules", action: "delete", notes: "Alert config" },
+  { target: "digestTrials", action: "delete", notes: "7-day Pro digest trial record (#11548)" },
+  { target: "lifecycleEnrollments", action: "delete", notes: "Signup lifecycle cohort assignment and D0 state (#11549)" },
+  { target: "lifecycleEmails", action: "delete", notes: "Signup lifecycle email send ledger and pending retry payloads (#11549)" },
+  { target: "emailEngagementEvents", action: "delete", notes: "Brief/alert email opens and clicks" },
   { target: "telegramPairingTokens", action: "delete", notes: "Telegram pairing" },
   {
     target: "followedCountries",
@@ -99,12 +104,16 @@ export const ACCOUNT_DELETION_REGISTRY: readonly RegistryEntry[] = [
     notes: "Contract account (customer company terms); holds no userId, so a member's deletion leaves it",
   },
   { target: "enterpriseAccountLocks", action: "skip", notes: "Per-account OCC locks; no userId" },
+  { target: "enterpriseEmaIssuers", action: "skip", notes: "Account's trusted Claude issuer URLs; no userId" },
   { target: "apiUsageRollups", action: "delete", notes: "Usage windows" },
   { target: "apiPlanLimitNotices", action: "delete", notes: "Plan-limit notices" },
+  { target: "userDashboardTabs", action: "delete", notes: "Synced dashboard tabs and their delete markers (#11141)" },
+  { target: "userDashboardTabVersionFloors", action: "delete", notes: "Highest pruned tab version per variant (#11141)" },
   { target: "alertScopeNotices", action: "delete", notes: "Alert scope migration markers and notice outbox (#10873)" },
   { target: "checkoutAdmissions", action: "delete", notes: "Checkout admission counters" },
   { target: "proBusinessUpgradeAdmissions", action: "delete", notes: "Pro Business upgrade admission counters" },
   { target: "checkoutSessionEvents", action: "delete", notes: "Checkout funnel session log" },
+  { target: "checkoutRecoveryEmails", action: "delete", notes: "Checkout recovery send ledger; an unsent claim holds the email and its address" },
   {
     target: "proActivationPresentations",
     action: "delete",
@@ -189,6 +198,26 @@ export const ACCOUNT_DELETION_REGISTRY: readonly RegistryEntry[] = [
     notes: "No userId index; TTL/self-prune only",
   },
   {
+    target: "signupAlertState",
+    action: "skip",
+    notes: "One global ops row for the sign-up collapse alarm; no userId",
+  },
+  {
+    target: "lifecycleReadoutRuns",
+    action: "skip",
+    notes: "One aggregate weekly ops readout row per ISO week; no userId or per-user PII (#11549)",
+  },
+  {
+    target: "readoutRuns",
+    action: "skip",
+    notes: "Aggregate experiment/acceptance readout evaluations, daily digests, and red alerts; no userId or per-user PII",
+  },
+  {
+    target: "internalMcpAuditLogs",
+    action: "skip",
+    notes: "Zero-PII audit log of owner-only internal MCP tool calls (identifiers hashed as keyed prefixes; pruned after 90d)",
+  },
+  {
     target: "checkoutTimeoutEvents",
     action: "skip",
     notes: "No userId index",
@@ -209,6 +238,16 @@ export const ACCOUNT_DELETION_REGISTRY: readonly RegistryEntry[] = [
     notes: "entitlements:{env}:{userId}",
   },
   {
+    target: "redis:digest-trial",
+    action: "delete",
+    notes: "relay:digest-trial:{userId}",
+  },
+  {
+    target: "redis:mcp-eligible-user",
+    action: "delete",
+    notes: "mcp:eligible-user:{userId}",
+  },
+  {
     target: "redis:user-api-key",
     action: "delete",
     notes: "user-api-key:<sha256> and bootstrap-user-api-key-invalid:<sha256>",
@@ -216,7 +255,7 @@ export const ACCOUNT_DELETION_REGISTRY: readonly RegistryEntry[] = [
   {
     target: "redis:briefs",
     action: "delete",
-    notes: "sets brief:erased:{userId} (1-day TTL; a racing digest compose removes its own brief when it sees it), then deletes brief:{userId}:{slot} and brief:l10n:{userId}:{slot} for every indexed slot and the pointer slot; then, only once those succeed, the brief:slots:{userId} index and brief:latest:{userId} pointer",
+    notes: "sets brief:erased:{userId} (1-day TTL; a racing digest compose removes its own brief when it sees it), then deletes brief:{userId}:{slot} and brief:l10n:{userId}:{slot} for every indexed slot and the pointer slot; then, only once those succeed, the brief:slots:{userId} index and brief:latest:{userId} pointer; completion atomically schedules a second sweep 15 minutes later: one escaped SCAN MATCH pass that deletes every account brief key a racing compose can write (envelopes, localized siblings, the slot index and the latest pointer, but not the erase tombstone), one cursor page per action with bounded delete batches and five attempts per page retaining failed-delete keys, even when billing cleanup reopens deletion; 1,000 pages total (COUNT 1,000), above one full keyspace scan; budget exhaustion emits account_deletion_brief_sweep_truncated with the next cursor for operator continuation, and exhausted failures emit account_deletion_brief_sweep_failed",
   },
   {
     target: "redis:brief-translation-user-cache",
@@ -228,6 +267,12 @@ export const ACCOUNT_DELETION_REGISTRY: readonly RegistryEntry[] = [
     action: "delete",
     notes: "wm:notif:sent:v1:{userId}, the alerts delivered to the account; also expires 7 days after the last one. "
       + "Sets wm:notif:sent-erased:v1:{userId} for 7 days first, which makes the relay refuse a late write for the account",
+  },
+  {
+    target: "redis:news-alert-anchor-recipients",
+    action: "skip",
+    notes: "news:alert-anchor-recipients:v1:{edition}:{sha256}, the user ids a deliverable news alert reached, scored by receipt time, read to skip a reworded repeat (#10916); "
+      + "keyed by headline with no per-user index, 24 h TTL",
   },
   {
     target: "clerk.users",
@@ -290,6 +335,12 @@ export const ACCOUNT_DELETION_REGISTRY: readonly RegistryEntry[] = [
   { target: "intelHistory", action: "skip", notes: "Global intel corpus, not user-scoped" },
   { target: "intelHistoryRetractions", action: "skip", notes: "Global intel corpus" },
   { target: "intelHistoryAppendLocks", action: "skip", notes: "Global OCC locks" },
+  { target: "investigations", action: "skip", notes: "Global investigation records, not user-scoped" },
+  { target: "investigationSensors", action: "skip", notes: "Global declarative sensor records, not user-scoped" },
+  { target: "investigationTripwires", action: "skip", notes: "Global tripwire records, not user-scoped" },
+  { target: "brierCalibrations", action: "skip", notes: "Global domain calibration metrics, not user-scoped" },
+  { target: "investigationVotes", action: "delete", notes: "User Signal-vs-Slop votes keyed by userId" },
+  { target: "investigationSubscriptions", action: "delete", notes: "User tripwire alert subscriptions keyed by userId" },
   { target: "proBusinessUpgradeClaims", action: "skip", notes: "Ephemeral change-plan claims keyed by provider subscription id; no userId" },
   // Company Monitoring children follow their account row, which is `delegate`
   // above. markOwnerDeleted / advanceAccountPurge owns their lifecycle; this
@@ -319,6 +370,9 @@ export const ERASE_WRITE_BUDGET = 64;
  * external retry ladder's max backoff) so a live retry is never doubled.
  */
 export const PENDING_STALE_AFTER_MS = 10 * 60_000;
+
+/** Delay before the sweep that removes briefs a racing compose left behind. */
+export const BRIEF_SWEEP_DELAY_MS = 15 * 60_000;
 
 export async function sha256Hex(value: string): Promise<string> {
   const digest = await crypto.subtle.digest(

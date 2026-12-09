@@ -243,9 +243,9 @@
     },
     {
       "name": "AP News",
-      "url": "https://news.google.com/rss/search?q=site%3Aapnews.com%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site%3Aapnews.com%20%22World%20News%22%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
       "browser": {
-        "url": "https://news.google.com/rss/search?q=site:apnews.com&hl=en-US&gl=US&ceid=US:en"
+        "url": "https://news.google.com/rss/search?q=site:apnews.com+%22World+News%22&hl=en-US&gl=US&ceid=US:en"
       },
       "placements": [
         {
@@ -306,7 +306,6 @@
     {
       "name": "New York Times World",
       "url": "https://rss.nytimes.com/services/xml/rss/nyt/World.xml",
-      "newestFirst": true,
       "notes": [
         "Major publishers Google News World leads with and no feed carried (2026-10-16 audit). Publisher RSS since issue #10937; it previously used a Google News site: query.",
         "Major publishers Google News World leads with and no feed carried (2026-10-16 audit). Last in the category, so the free-tier cap's declaration-order pick keeps every earlier source."
@@ -746,9 +745,9 @@
     },
     {
       "name": "CTV News",
-      "url": "https://news.google.com/rss/search?q=site%3Actvnews.ca%20when%3A1d&hl=en-CA&gl=CA&ceid=CA:en",
+      "url": "https://www.ctvnews.ca/arc/outboundfeeds/sitemap-news/latest/",
       "notes": [
-        "GNews-only (#6604): no parseable native RSS. CA locale. Do not allowlist publisher hosts."
+        "The digest reads the publisher news sitemap (PR #11522). The browser keeps the CA-locale Google News search (#6604) because the browser parser reads only RSS and Atom."
       ],
       "placements": [
         {
@@ -757,11 +756,14 @@
           "serverOrder": 31,
           "browserOrder": 31
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Actvnews.ca%20when%3A1d&hl=en-CA&gl=CA&ceid=CA:en"
+      }
     },
     {
       "name": "CP24",
-      "url": "https://news.google.com/rss/search?q=site%3Acp24.com%20when%3A1d&hl=en-CA&gl=CA&ceid=CA:en",
+      "url": "https://www.cp24.com/arc/outboundfeeds/sitemap-news/latest/",
       "placements": [
         {
           "edition": "full",
@@ -769,11 +771,14 @@
           "serverOrder": 32,
           "browserOrder": 32
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Acp24.com%20when%3A1d&hl=en-CA&gl=CA&ceid=CA:en"
+      }
     },
     {
       "name": "Montreal Gazette",
-      "url": "https://news.google.com/rss/search?q=site%3Amontrealgazette.com%20when%3A1d&hl=en-CA&gl=CA&ceid=CA:en",
+      "url": "https://montrealgazette.com/news-sitemap.xml",
       "placements": [
         {
           "edition": "full",
@@ -781,7 +786,10 @@
           "serverOrder": 33,
           "browserOrder": 33
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Amontrealgazette.com%20when%3A1d&hl=en-CA&gl=CA&ceid=CA:en"
+      }
     },
     {
       "name": "France 24",
@@ -1013,6 +1021,7 @@
     {
       "name": "NRK",
       "url": "https://www.nrk.no/nyheter/siste.rss",
+      "headlineLang": "no",
       "placements": [
         {
           "edition": "full",
@@ -1025,6 +1034,7 @@
     {
       "name": "Aftenposten",
       "url": "https://www.aftenposten.no/rss",
+      "headlineLang": "no",
       "placements": [
         {
           "edition": "full",
@@ -1037,6 +1047,7 @@
     {
       "name": "DR Nyheder",
       "url": "https://www.dr.dk/nyheder/service/feeds/allenyheder",
+      "headlineLang": "da",
       "placements": [
         {
           "edition": "full",
@@ -1361,7 +1372,7 @@
     },
     {
       "name": "Ukrainska Pravda EN",
-      "url": "https://news.google.com/rss/search?q=site%3Aeuromaidanpress.com%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.pravda.com.ua/eng/rss/",
       "placements": [
         {
           "edition": "full",
@@ -1386,7 +1397,7 @@
     },
     {
       "name": "Hromadske EN",
-      "url": "https://news.google.com/rss/search?q=site%3Ahromadske.ua%20when%3A3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://hromadske.ua/en/sitemap/news.xml",
       "placements": [
         {
           "edition": "full",
@@ -1394,11 +1405,14 @@
           "serverOrder": 40,
           "browserOrder": 84
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Ahromadske.ua%20when%3A3d&hl=en-US&gl=US&ceid=US:en"
+      }
     },
     {
       "name": "Ukrainska Pravda",
-      "url": "https://news.google.com/rss/search?q=site%3Apravda.com.ua%20when%3A2d&hl=uk&gl=UA&ceid=UA:uk",
+      "url": "https://www.pravda.com.ua/rss",
       "lang": "uk",
       "notes": [
         "Ukrainian (uk) native pack for uk digests (#5959)",
@@ -1415,7 +1429,7 @@
     },
     {
       "name": "Hromadske",
-      "url": "https://news.google.com/rss/search?q=site%3Ahromadske.ua%20when%3A3d&hl=uk&gl=UA&ceid=UA:uk",
+      "url": "https://hromadske.ua/sitemap/news.xml",
       "lang": "uk",
       "placements": [
         {
@@ -1424,11 +1438,14 @@
           "serverOrder": 42,
           "browserOrder": 86
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Ahromadske.ua%20when%3A3d&hl=uk&gl=UA&ceid=UA:uk"
+      }
     },
     {
       "name": "Bihus.Info",
-      "url": "https://news.google.com/rss/search?q=site%3Abihus.info%20when%3A7d&hl=uk&gl=UA&ceid=UA:uk",
+      "url": "https://bihus.info/feed/",
       "lang": "uk",
       "placements": [
         {
@@ -1441,7 +1458,7 @@
     },
     {
       "name": "Slidstvo.Info",
-      "url": "https://news.google.com/rss/search?q=site%3Aslidstvo.info%20when%3A7d&hl=uk&gl=UA&ceid=UA:uk",
+      "url": "https://www.slidstvo.info/feed/",
       "lang": "uk",
       "placements": [
         {
@@ -1454,7 +1471,7 @@
     },
     {
       "name": "ZN.UA",
-      "url": "https://news.google.com/rss/search?q=site%3Azn.ua%20when%3A3d&hl=uk&gl=UA&ceid=UA:uk",
+      "url": "https://zn.ua/ukr/rss/full/",
       "lang": "uk",
       "placements": [
         {
@@ -1468,6 +1485,7 @@
     {
       "name": "TVN24",
       "url": "https://tvn24.pl/swiat.xml",
+      "headlineLang": "pl",
       "browser": {
         "url": {
           "en": "https://tvn24.pl/swiat.xml",
@@ -1490,6 +1508,7 @@
     {
       "name": "Rzeczpospolita",
       "url": "https://www.rp.pl/rss_main",
+      "headlineLang": "pl",
       "browser": {
         "url": {
           "en": "https://www.rp.pl/rss_main",
@@ -1770,7 +1789,7 @@
     },
     {
       "name": "Polityka",
-      "url": "https://news.google.com/rss/search?q=site%3Apolityka.pl%20when%3A2d&hl=pl&gl=PL&ceid=PL:pl",
+      "url": "https://www.polityka.pl/rss/articles.xml?list=517",
       "lang": "pl",
       "placements": [
         {
@@ -1783,7 +1802,7 @@
     },
     {
       "name": "Onet",
-      "url": "https://news.google.com/rss/search?q=site%3Awiadomosci.onet.pl%20when%3A2d&hl=pl&gl=PL&ceid=PL:pl",
+      "url": "https://wiadomosci.onet.pl/.feed",
       "lang": "pl",
       "placements": [
         {
@@ -1822,7 +1841,7 @@
     },
     {
       "name": "Kathimerini",
-      "url": "https://news.google.com/rss/search?q=site%3Akathimerini.gr%20when%3A2d&hl=el&gl=GR&ceid=GR:el",
+      "url": "https://www.kathimerini.gr/infeeds/googlenews/nx-googlenews-feed.xml",
       "lang": "el",
       "strategicDefault": true,
       "notes": [
@@ -1835,7 +1854,10 @@
           "serverOrder": 70,
           "browserOrder": 59
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Akathimerini.gr%20when%3A2d&hl=el&gl=GR&ceid=GR:el"
+      }
     },
     {
       "name": "Naftemporiki",
@@ -1878,7 +1900,7 @@
     },
     {
       "name": "Proto Thema",
-      "url": "https://news.google.com/rss/search?q=site%3Aprotothema.gr%20when%3A2d&hl=el&gl=GR&ceid=GR:el",
+      "url": "https://www.protothema.gr/rss",
       "lang": "el",
       "placements": [
         {
@@ -1943,7 +1965,7 @@
     },
     {
       "name": "CNN Greece",
-      "url": "https://news.google.com/rss/search?q=site%3Acnn.gr%20when%3A2d&hl=el&gl=GR&ceid=GR:el",
+      "url": "https://www.cnn.gr/eidhseis?format=feed&type=rss",
       "lang": "el",
       "placements": [
         {
@@ -2083,7 +2105,7 @@
     },
     {
       "name": "Iran International",
-      "url": "https://news.google.com/rss/search?q=site%3Airanintl.com%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.iranintl.com/en/feed",
       "placements": [
         {
           "edition": "full",
@@ -2095,7 +2117,7 @@
     },
     {
       "name": "Haaretz",
-      "url": "https://news.google.com/rss/search?q=site%3Ahaaretz.com%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.haaretz.com/news-sitemap-content.xml",
       "placements": [
         {
           "edition": "full",
@@ -2103,7 +2125,10 @@
           "serverOrder": 6,
           "browserOrder": 9
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Ahaaretz.com%20when%3A7d&hl=en-US&gl=US&ceid=US:en"
+      }
     },
     {
       "name": "Jerusalem Post",
@@ -2131,7 +2156,7 @@
     },
     {
       "name": "Arab News",
-      "url": "https://news.google.com/rss/search?q=site%3Aarabnews.com%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.arabnews.com/rss.xml",
       "placements": [
         {
           "edition": "full",
@@ -2168,9 +2193,6 @@
     {
       "name": "The National",
       "url": "https://www.thenationalnews.com/arc/outboundfeeds/rss/?outputType=xml",
-      "browser": {
-        "url": "https://news.google.com/rss/search?q=site:thenationalnews.com+when:2d&hl=en-US&gl=US&ceid=US:en"
-      },
       "placements": [
         {
           "edition": "full",
@@ -2195,6 +2217,7 @@
     {
       "name": "Asharq Business",
       "url": "https://asharqbusiness.com/rss.xml",
+      "headlineLang": "ar",
       "placements": [
         {
           "edition": "full",
@@ -2221,7 +2244,7 @@
     },
     {
       "name": "Yemen Online",
-      "url": "https://news.google.com/rss/search?q=site%3Ayemenonline.info%20when%3A14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://yemenonline.info/feed",
       "notes": [
         "Validated crisis-floor desks (#6813-#6818, #6824-#6825)."
       ],
@@ -2260,7 +2283,7 @@
     },
     {
       "name": "Enab Baladi English",
-      "url": "https://news.google.com/rss/search?q=site%3Aenglish.enabbaladi.net%20when%3A14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://english.enabbaladi.net/feed/",
       "placements": [
         {
           "edition": "full",
@@ -2595,7 +2618,7 @@
     },
     {
       "name": "MarketWatch",
-      "url": "https://news.google.com/rss/search?q=site%3Amarketwatch.com%20markets%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://feeds.content.dowjones.io/public/rss/mw_topstories",
       "notes": [
         "Direct MarketWatch RSS returns frequent 403s from cloud IPs; use Google News fallback."
       ],
@@ -2769,7 +2792,7 @@
     },
     {
       "name": "PR Newswire",
-      "url": "https://news.google.com/rss/search?q=site%3Aprnewswire.com%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.prnewswire.com/rss/news-releases-list.rss",
       "placements": [
         {
           "edition": "full",
@@ -3300,7 +3323,7 @@
     },
     {
       "name": "Hiiraan Online",
-      "url": "https://news.google.com/rss/search?q=site%3Ahiiraan.com%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://hiiraan.com/news.xml",
       "placements": [
         {
           "edition": "full",
@@ -3356,7 +3379,7 @@
     },
     {
       "name": "Citi Newsroom",
-      "url": "https://news.google.com/rss/search?q=site%3Acitinewsroom.com%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.citinewsroom.com/sitemap-news.xml",
       "placements": [
         {
           "edition": "full",
@@ -3364,7 +3387,10 @@
           "serverOrder": 21,
           "browserOrder": 22
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Acitinewsroom.com%20when%3A7d&hl=en-US&gl=US&ceid=US:en"
+      }
     },
     {
       "name": "Le Quotidien",
@@ -3854,10 +3880,7 @@
     },
     {
       "name": "South China Morning Post",
-      "url": "https://news.google.com/rss/search?q=site%3Ascmp.com%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
-      "browser": {
-        "url": "https://www.scmp.com/rss/91/feed/"
-      },
+      "url": "https://www.scmp.com/rss/91/feed/",
       "placements": [
         {
           "edition": "full",
@@ -3900,7 +3923,7 @@
     },
     {
       "name": "Xinhua",
-      "url": "https://news.google.com/rss/search?q=site%3Axinhuanet.com%20OR%20Xinhua%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site%3Anews.cn%20OR%20Xinhua%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
       "deadlinePriority": 100,
       "notes": [
         "China coverage feeds must start before the full digest's later batches. Otherwise a slow cold build can report timeout for an otherwise healthy source while the seed transport remains fresh."
@@ -4189,7 +4212,7 @@
     },
     {
       "name": "Jakarta Post",
-      "url": "https://news.google.com/rss/search?q=site%3Athejakartapost.com%20when%3A3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.thejakartapost.com/sitemap_news.xml",
       "notes": [
         "SE Asia security (#5954)"
       ],
@@ -4200,7 +4223,10 @@
           "serverOrder": 33,
           "browserOrder": 41
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Athejakartapost.com%20when%3A3d&hl=en-US&gl=US&ceid=US:en"
+      }
     },
     {
       "name": "Rappler",
@@ -4279,7 +4305,7 @@
     },
     {
       "name": "The Daily Star",
-      "url": "https://news.google.com/rss/search?q=site%3Athedailystar.net%20when%3A14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.thedailystar.net/googlenews.xml",
       "placements": [
         {
           "edition": "full",
@@ -4287,11 +4313,14 @@
           "serverOrder": 40,
           "browserOrder": 47
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Athedailystar.net%20when%3A14d&hl=en-US&gl=US&ceid=US:en"
+      }
     },
     {
       "name": "Dhaka Tribune",
-      "url": "https://news.google.com/rss/search?q=site%3Adhakatribune.com%20when%3A14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.dhakatribune.com/feed/",
       "placements": [
         {
           "edition": "full",
@@ -4319,7 +4348,7 @@
     },
     {
       "name": "Japan Times",
-      "url": "https://news.google.com/rss/search?q=site%3Ajapantimes.co.jp%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.japantimes.co.jp/feed/",
       "placements": [
         {
           "edition": "full",
@@ -4486,19 +4515,6 @@
       ]
     },
     {
-      "name": "CSIS",
-      "url": "https://news.google.com/rss/search?q=site:csis.org+when:7d&hl=en&gl=US&ceid=US:en",
-      "type": "defense",
-      "placements": [
-        {
-          "edition": "intel",
-          "category": "intel",
-          "browserOrder": 11,
-          "serverOrder": 25
-        }
-      ]
-    },
-    {
       "name": "ISW",
       "url": "https://news.google.com/rss/search?q=site%3Aunderstandingwar.org%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
       "notes": [
@@ -4611,7 +4627,7 @@
     },
     {
       "name": "Reuters Science",
-      "url": "https://news.google.com/rss/search?q=site%3Areuters.com%20science%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site%3Areuters.com%2Fscience%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "full",
@@ -4744,9 +4760,6 @@
     {
       "name": "a16z Blog",
       "url": "https://www.a16z.news/feed",
-      "browser": {
-        "url": "https://news.google.com/rss/search?q=site:a16z.com+OR+\"Andreessen+Horowitz\"+blog+when:14d&hl=en-US&gl=US&ceid=US:en"
-      },
       "placements": [
         {
           "edition": "tech",
@@ -4795,9 +4808,6 @@
     {
       "name": "EU Startups",
       "url": "https://www.eu-startups.com/feed/",
-      "browser": {
-        "url": "https://news.google.com/rss/search?q=site:eu-startups.com+when:7d&hl=en-US&gl=US&ceid=US:en"
-      },
       "notes": [
         "Europe"
       ],
@@ -4837,9 +4847,6 @@
     {
       "name": "Tech in Asia",
       "url": "https://www.techinasia.com/feed",
-      "browser": {
-        "url": "https://news.google.com/rss/search?q=site:techinasia.com+when:7d&hl=en-US&gl=US&ceid=US:en"
-      },
       "notes": [
         "Asia - General"
       ],
@@ -4911,7 +4918,7 @@
     },
     {
       "name": "YC News",
-      "url": "https://news.ycombinator.com/rss",
+      "url": "https://news.google.com/rss/search?q=(\"Y+Combinator\"+OR+\"YC-backed\")+when:7d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "tech",
@@ -4997,7 +5004,7 @@
     },
     {
       "name": "Tech Antitrust",
-      "url": "https://news.google.com/rss/search?q=tech%20antitrust%20OR%20FTC%20Google%20OR%20FTC%20Apple%20OR%20FTC%20Amazon%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(antitrust%20OR%20%22competition%20law%22)%20(%22Big%20Tech%22%20OR%20Google%20OR%20Apple%20OR%20Amazon%20OR%20Meta%20OR%20Microsoft%20OR%20Nvidia)%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "tech",
@@ -5009,7 +5016,7 @@
     },
     {
       "name": "GitHub Blog",
-      "url": "https://github.blog/feed/",
+      "url": "https://blog.github.com/feed/",
       "placements": [
         {
           "edition": "tech",
@@ -5021,9 +5028,9 @@
     },
     {
       "name": "VC News",
-      "url": "https://news.google.com/rss/search?q=(%22Series%20A%22%20OR%20%22Series%20B%22%20OR%20%22Series%20C%22%20OR%20%22venture%20capital%22%20OR%20%22funding%20round%22)%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(%22Series%20A%22%20OR%20%22Series%20B%22%20OR%20%22Series%20C%22)%20(raises%20OR%20raised%20OR%20secures%20OR%20lands%20OR%20closes)%20-preferred%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
       "browser": {
-        "url": "https://news.google.com/rss/search?q=(\"Series+A\"+OR+\"Series+B\"+OR+\"Series+C\"+OR+\"funding+round\"+OR+\"venture+capital\")+when:7d&hl=en-US&gl=US&ceid=US:en"
+        "url": "https://news.google.com/rss/search?q=(\"Series+A\"+OR+\"Series+B\"+OR+\"Series+C\")+(raises+OR+raised+OR+secures+OR+lands+OR+closes)+-preferred+when:7d&hl=en-US&gl=US&ceid=US:en"
       },
       "placements": [
         {
@@ -5249,9 +5256,9 @@
     },
     {
       "name": "Forex News",
-      "url": "https://news.google.com/rss/search?q=(forex%20OR%20currency%20OR%20%22exchange%20rate%22%20OR%20FX%20OR%20%22US%20dollar%22)%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(forex%20OR%20currency%20OR%20\"exchange%20rate\"%20OR%20FX%20OR%20\"US%20dollar\")%20-gaming%20-\"in-game\"%20-MMORPG%20-MMO%20when:2d&hl=en-US&gl=US&ceid=US:en",
       "browser": {
-        "url": "https://news.google.com/rss/search?q=(\"forex\"+OR+\"currency\"+OR+\"FX+market\")+trading+when:1d&hl=en-US&gl=US&ceid=US:en"
+        "url": "https://news.google.com/rss/search?q=(\"forex\"%20OR%20\"currency\"%20OR%20\"FX%20market\")%20trading%20-gaming%20-\"in-game\"%20-MMORPG%20-MMO%20when:1d&hl=en-US&gl=US&ceid=US:en"
       },
       "placements": [
         {
@@ -5303,7 +5310,7 @@
     },
     {
       "name": "The Block",
-      "url": "https://news.google.com/rss/search?q=site:theblock.co+when:1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.theblock.co/rss.xml",
       "placements": [
         {
           "edition": "finance",
@@ -5406,7 +5413,7 @@
     },
     {
       "name": "Bloomberg Crypto",
-      "url": "https://news.google.com/rss/search?q=bloomberg+crypto+when:1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.bloomberg.com/feeds/crypto/news.rss",
       "placements": [
         {
           "edition": "finance",
@@ -5583,7 +5590,7 @@
     },
     {
       "name": "Banking Rules",
-      "url": "https://news.google.com/rss/search?q=(Basel%20OR%20%22capital%20requirements%22%20OR%20%22banking%20regulation%22)%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(\"Basel%20Committee\"%20OR%20\"Basel%20III\"%20OR%20\"Basel%20IV\"%20OR%20\"Basel%203.1\"%20OR%20\"Basel%20endgame\"%20OR%20\"capital%20requirements\"%20OR%20\"banking%20regulation\")%20when:7d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "finance",
@@ -5610,9 +5617,9 @@
     },
     {
       "name": "Hedge Fund News",
-      "url": "https://news.google.com/rss/search?q=(%22hedge%20fund%22%20OR%20Bridgewater%20OR%20Citadel%20OR%20Renaissance)%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(\"hedge%20fund\"%20OR%20\"Bridgewater%20Associates\"%20OR%20\"Ray%20Dalio\"%20OR%20\"Citadel%20Securities\"%20OR%20\"Renaissance%20Technologies\")%20when:7d&hl=en-US&gl=US&ceid=US:en",
       "browser": {
-        "url": "https://news.google.com/rss/search?q=(\"hedge+fund\"+OR+\"Bridgewater\"+OR+\"Citadel\"+OR+\"Renaissance\")+when:7d&hl=en-US&gl=US&ceid=US:en"
+        "url": "https://news.google.com/rss/search?q=(\"hedge%20fund\"%20OR%20\"Bridgewater%20Associates\"%20OR%20\"Ray%20Dalio\"%20OR%20\"Citadel%20Securities\"%20OR%20\"Renaissance%20Technologies\")%20when:7d&hl=en-US&gl=US&ceid=US:en"
       },
       "placements": [
         {
@@ -5625,7 +5632,7 @@
     },
     {
       "name": "Private Equity",
-      "url": "https://news.google.com/rss/search?q=(%22private%20equity%22%20OR%20Blackstone%20OR%20KKR%20OR%20Apollo%20OR%20Carlyle)%20when%3A3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(\"private%20equity\"%20OR%20\"Blackstone%20Inc\"%20OR%20\"KKR%20%26%20Co\"%20OR%20\"Apollo%20Global\"%20OR%20\"Carlyle%20Group\")%20when:3d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "finance",
@@ -5688,7 +5695,7 @@
     },
     {
       "name": "Arabian Business",
-      "url": "https://news.google.com/rss/search?q=site%3Aarabianbusiness.com%20(Saudi%20Arabia%20OR%20UAE%20OR%20GCC)%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.arabianbusiness.com/news-sitemap.xml",
       "placements": [
         {
           "edition": "finance",
@@ -5696,7 +5703,10 @@
           "serverOrder": 0,
           "browserOrder": 0
         }
-      ]
+      ],
+      "browser": {
+        "url": "https://news.google.com/rss/search?q=site%3Aarabianbusiness.com%20(Saudi%20Arabia%20OR%20UAE%20OR%20GCC)%20when%3A7d&hl=en-US&gl=US&ceid=US:en"
+      }
     },
     {
       "name": "Gulf FDI",
@@ -5739,7 +5749,7 @@
     },
     {
       "name": "Kitco News",
-      "url": "https://news.google.com/rss/search?q=site%3Akitco.com%20gold%20OR%20silver%20OR%20commodity%20OR%20metals%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.kitco.com/static-sitemaps/news.xml",
       "browser": {
         "url": "https://news.google.com/rss/search?q=site:kitco.com+(gold+OR+silver+OR+metals)+when:1d&hl=en-US&gl=US&ceid=US:en"
       },
@@ -5769,7 +5779,7 @@
     },
     {
       "name": "Bloomberg Commodities",
-      "url": "https://news.google.com/rss/search?q=site%3Abloomberg.com%20commodities%20OR%20metals%20OR%20mining%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site:bloomberg.com%20(intitle:commodities%20OR%20intitle:metals%20OR%20intitle:mining%20OR%20intitle:copper%20OR%20intitle:gold%20OR%20intitle:silver%20OR%20intitle:oil%20OR%20intitle:aluminum%20OR%20intitle:aluminium)%20when:1d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "commodity",
@@ -5781,7 +5791,7 @@
     },
     {
       "name": "Reuters Commodities",
-      "url": "https://news.google.com/rss/search?q=site%3Areuters.com%20commodities%20OR%20metals%20OR%20mining%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site:reuters.com%20(intitle:commodities%20OR%20intitle:metals%20OR%20intitle:mining%20OR%20intitle:copper%20OR%20intitle:gold%20OR%20intitle:silver%20OR%20intitle:oil%20OR%20intitle:aluminum%20OR%20intitle:aluminium)%20when:1d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "commodity",
@@ -5805,7 +5815,7 @@
     },
     {
       "name": "CNBC Commodities",
-      "url": "https://news.google.com/rss/search?q=site%3Acnbc.com%20(commodities%20OR%20metals%20OR%20gold%20OR%20copper)%20when%3A1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site:cnbc.com%20(intitle:commodities%20OR%20intitle:metals%20OR%20intitle:mining%20OR%20intitle:copper%20OR%20intitle:gold%20OR%20intitle:silver%20OR%20intitle:oil%20OR%20intitle:aluminum%20OR%20intitle:aluminium)%20when:1d&hl=en-US&gl=US&ceid=US:en",
       "notes": [
         "Commodity Trade Mantra REMOVED in parity with src/config/feeds.ts (PR #3715 review follow-up #3717). Server emits ~10 items per refresh but the client filters digest items against the client feed-name set (src/app/data-loader.ts:908-914), so these are invisible to users. Worse, the server truncates to MAX_ITEMS_PER_CATEGORY (list-feed- digest.ts:1076-1082) BEFORE the client filter — so invisible CTM items crowd out visible commodity-news items, leaving the panel with fewer results. The other 6 commodity-news feeds (Kitco / Mining.com / Bloomberg / Reuters / S&P / CNBC) cover the same territory.",
         "Commodity Trade Mantra REMOVED (PR #3715 review): commoditytrademantra.com wholesale-403s any direct fetch AND Google News returns 0 items for site:commoditytrademantra.com at every probed time window (publisher effectively not indexed by Google News). commodity-news still has Mining.com / Bloomberg / Reuters / S&P Global / CNBC — coverage isn't lost."
@@ -5935,10 +5945,7 @@
     },
     {
       "name": "EIA Reports",
-      "url": "https://news.google.com/rss/search?q=site%3Aeia.gov%20energy%20oil%20gas%20when%3A14d&hl=en-US&gl=US&ceid=US:en",
-      "browser": {
-        "url": "https://www.eia.gov/rss/press_room.xml"
-      },
+      "url": "https://www.eia.gov/rss/todayinenergy.xml",
       "placements": [
         {
           "edition": "commodity",
@@ -6016,10 +6023,7 @@
     },
     {
       "name": "Northern Miner",
-      "url": "https://news.google.com/rss/search?q=site%3Anorthernminer.com%20when%3A7d&hl=en-US&gl=US&ceid=US:en",
-      "browser": {
-        "url": "https://www.northernminer.com/feed/"
-      },
+      "url": "https://www.northernminer.com/feed/",
       "placements": [
         {
           "edition": "commodity",
@@ -6073,7 +6077,7 @@
     },
     {
       "name": "Mine Web (SNL)",
-      "url": "https://news.google.com/rss/search?q=(%22mining%20company%22%20OR%20%22mine%20production%22%20OR%20%22mining%20operations%22)%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(\"mining%20company\"%20OR%20\"mine%20production\"%20OR%20\"mining%20operations\")%20-bitcoin%20-crypto%20-cryptocurrency%20when:2d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "commodity",
@@ -6481,7 +6485,7 @@
     },
     {
       "name": "Seeking Alpha Metals",
-      "url": "https://news.google.com/rss/search?q=site%3Aseekingalpha.com%20(gold%20OR%20silver%20OR%20copper%20OR%20mining)%20when%3A2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://seekingalpha.com/tag/gold-and-precious-metals.xml",
       "placements": [
         {
           "edition": "commodity",
@@ -6733,7 +6737,7 @@
     },
     {
       "name": "USNI News",
-      "url": "https://news.google.com/rss/search?q=site:news.usni.org+when:3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.usni.org/feed",
       "type": "defense",
       "placements": [
         {
@@ -6933,6 +6937,7 @@
     {
       "name": "Correctiv",
       "url": "https://correctiv.org/feed/",
+      "headlineLang": "de",
       "type": "investigative",
       "notes": [
         "German investigative journalism & fact-checking nonprofit"
@@ -7373,7 +7378,7 @@
     },
     {
       "name": "RUSI",
-      "url": "https://news.google.com/rss/search?q=site:rusi.org+when:3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.rusi.org/rss/whats-new.xml",
       "notes": [
         "RUSI - Royal United Services Institute (UK defense & security)"
       ],
@@ -7383,19 +7388,13 @@
           "category": "thinktanks",
           "browserOrder": 9,
           "serverOrder": 12
-        }
-      ]
-    },
-    {
-      "name": "RUSI",
-      "url": "https://news.google.com/rss/search?q=site:rusi.org+when:7d&hl=en-US&gl=US&ceid=US:en",
-      "type": "research",
-      "placements": [
+        },
         {
           "edition": "intel",
           "category": "intel",
           "browserOrder": 23,
-          "serverOrder": 39
+          "serverOrder": 39,
+          "type": "research"
         }
       ]
     },
@@ -7480,7 +7479,7 @@
     },
     {
       "name": "O Globo",
-      "url": "https://news.google.com/rss/search?q=site:oglobo.globo.com+when:1d&hl=pt-BR&gl=BR&ceid=BR:pt-419",
+      "url": "https://oglobo.globo.com/rss/oglobo",
       "lang": "pt",
       "placements": [
         {
@@ -7830,7 +7829,7 @@
     },
     {
       "name": "The Information",
-      "url": "https://news.google.com/rss/search?q=site:theinformation.com+startup+OR+funding+when:3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.theinformation.com/feed",
       "placements": [
         {
           "edition": "tech",
@@ -7926,7 +7925,7 @@
     },
     {
       "name": "The Next Web",
-      "url": "https://news.google.com/rss/search?q=site:thenextweb.com+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://thenextweb.com/feed",
       "placements": [
         {
           "edition": "tech",
@@ -8249,7 +8248,7 @@
         {
           "edition": "tech",
           "category": "regionalStartups",
-          "browserOrder": 32,
+          "browserOrder": 34,
           "serverOrder": 23
         }
       ]
@@ -8261,8 +8260,38 @@
         {
           "edition": "tech",
           "category": "regionalStartups",
-          "browserOrder": 33,
+          "browserOrder": 35,
           "serverOrder": 24
+        }
+      ]
+    },
+    {
+      "name": "TechCentral (South Africa)",
+      "url": "https://techcentral.co.za/feed/",
+      "notes": [
+        "Africa"
+      ],
+      "placements": [
+        {
+          "edition": "tech",
+          "category": "regionalStartups",
+          "serverOrder": 33,
+          "browserOrder": 32
+        }
+      ]
+    },
+    {
+      "name": "TechAfrica News",
+      "url": "https://techafricanews.com/feed/",
+      "notes": [
+        "Africa"
+      ],
+      "placements": [
+        {
+          "edition": "tech",
+          "category": "regionalStartups",
+          "serverOrder": 34,
+          "browserOrder": 33
         }
       ]
     },
@@ -8284,7 +8313,10 @@
     },
     {
       "name": "YC Launches",
-      "url": "https://news.google.com/rss/search?q=(\"Y+Combinator\"+OR+\"YC+launch\"+OR+\"YC+W25\"+OR+\"YC+S25\")+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://hnrss.org/launches",
+      "linkHosts": [
+        "news.ycombinator.com"
+      ],
       "placements": [
         {
           "edition": "tech",
@@ -8331,8 +8363,8 @@
       ]
     },
     {
-      "name": "SEC Filings",
-      "url": "https://news.google.com/rss/search?q=(S-1+OR+\"IPO+filing\"+OR+\"SEC+filing\")+startup+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "name": "IPO Filing News",
+      "url": "https://news.google.com/rss/search?q=(\"IPO+filing\"+OR+\"files+for+IPO\"+OR+\"filed+for+an+IPO\"+OR+\"S-1+filing\"+OR+\"confidentially+filed\")+when:7d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "tech",
@@ -8356,7 +8388,7 @@
     },
     {
       "name": "Startup Funding",
-      "url": "https://news.google.com/rss/search?q=(\"startup+funding\"+OR+\"raised+funding\"+OR+\"raised+$\"+OR+\"funding+announced\")+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(\"startup+raises\"+OR+\"startup+raised\"+OR+\"startup+secures\"+OR+\"startup+funding+round\")+when:7d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "tech",
@@ -8392,7 +8424,7 @@
     },
     {
       "name": "EFF News",
-      "url": "https://news.google.com/rss/search?q=site:eff.org+OR+\"Electronic+Frontier+Foundation\"+when:14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.eff.org/rss.xml",
       "placements": [
         {
           "edition": "tech",
@@ -8419,7 +8451,7 @@
     },
     {
       "name": "EU Commission Digital",
-      "url": "https://news.google.com/rss/search?q=site:ec.europa.eu+digital+OR+technology+when:14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://digital-strategy.ec.europa.eu/en/rss.xml",
       "placements": [
         {
           "edition": "tech",
@@ -8471,6 +8503,21 @@
           "category": "policy",
           "browserOrder": 9,
           "serverOrder": 7
+        }
+      ]
+    },
+    {
+      "name": "Africa Tech Policy",
+      "url": "https://news.google.com/rss/search?q=(%22data+protection%22+OR+%22data+localisation%22+OR+%22AI+strategy%22+OR+%22AI+policy%22+OR+%22digital+sovereignty%22+OR+%22Smart+Africa%22)+(Africa+OR+Nigeria+OR+Kenya+OR+%22South+Africa%22+OR+Egypt+OR+Rwanda)+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "notes": [
+        "Africa Policy"
+      ],
+      "placements": [
+        {
+          "edition": "tech",
+          "category": "policy",
+          "serverOrder": 9,
+          "browserOrder": 10
         }
       ]
     },
@@ -8680,13 +8727,28 @@
     },
     {
       "name": "DevOps.com",
-      "url": "https://news.google.com/rss/search?q=site:devops.com+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://devops.com/feed.xml",
       "placements": [
         {
           "edition": "tech",
           "category": "cloud",
           "browserOrder": 2,
           "serverOrder": 2
+        }
+      ]
+    },
+    {
+      "name": "Africa Digital Infrastructure",
+      "url": "https://news.google.com/rss/search?q=(%22data+centre%22+OR+%22data+center%22+OR+%22subsea+cable%22+OR+%22internet+exchange%22)+(Africa+OR+Nigeria+OR+Kenya+OR+%22South+Africa%22+OR+Egypt)+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "notes": [
+        "Africa"
+      ],
+      "placements": [
+        {
+          "edition": "tech",
+          "category": "cloud",
+          "serverOrder": 3,
+          "browserOrder": 3
         }
       ]
     },
@@ -8767,7 +8829,7 @@
     },
     {
       "name": "All-In Podcast",
-      "url": "https://news.google.com/rss/search?q=\"All-In+podcast\"+(Chamath+OR+Sacks+OR+Friedberg)+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://rss.libsyn.com/shows/254861/destinations/1928300.xml",
       "placements": [
         {
           "edition": "tech",
@@ -8775,11 +8837,14 @@
           "browserOrder": 1,
           "serverOrder": 1
         }
+      ],
+      "linkHosts": [
+        "allinchamathjason.libsyn.com"
       ]
     },
     {
       "name": "a16z Insights",
-      "url": "https://news.google.com/rss/search?q=(\"a16z\"+OR+\"Andreessen+Horowitz\")+podcast+OR+interview+when:14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://feeds.simplecast.com/JGE3yC0V",
       "placements": [
         {
           "edition": "tech",
@@ -8787,11 +8852,14 @@
           "browserOrder": 2,
           "serverOrder": 2
         }
+      ],
+      "linkHosts": [
+        "a16z.simplecast.com"
       ]
     },
     {
       "name": "TWIST Episodes",
-      "url": "https://news.google.com/rss/search?q=\"This+Week+in+Startups\"+Jason+Calacanis+when:14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://feeds.megaphone.fm/LTANT7633840743",
       "placements": [
         {
           "edition": "tech",
@@ -8815,7 +8883,7 @@
     },
     {
       "name": "Lex Fridman Tech",
-      "url": "https://news.google.com/rss/search?q=(\"Lex+Fridman\"+interview)+(AI+OR+tech+OR+startup+OR+CEO)+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://lexfridman.com/feed/podcast/",
       "placements": [
         {
           "edition": "tech",
@@ -8827,7 +8895,7 @@
     },
     {
       "name": "Verge Shows",
-      "url": "https://news.google.com/rss/search?q=(\"Vergecast\"+OR+\"Decoder+podcast\"+Verge)+when:14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://feeds.megaphone.fm/vergecast",
       "notes": [
         "Tech Media Shows"
       ],
@@ -8842,7 +8910,7 @@
     },
     {
       "name": "Hard Fork (NYT)",
-      "url": "https://news.google.com/rss/search?q=\"Hard+Fork\"+podcast+NYT+when:14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://feeds.simplecast.com/l2i9YnTd",
       "placements": [
         {
           "edition": "tech",
@@ -8908,7 +8976,7 @@
     },
     {
       "name": "How I Built This",
-      "url": "https://news.google.com/rss/search?q=\"How+I+Built+This\"+Guy+Raz+when:14d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://feeds.megaphone.fm/VMP2035168248",
       "notes": [
         "Startup Shows"
       ],
@@ -8947,7 +9015,7 @@
     },
     {
       "name": "Bloomberg Markets",
-      "url": "https://news.google.com/rss/search?q=site:bloomberg.com+markets+when:1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.bloomberg.com/feeds/markets/news.rss",
       "placements": [
         {
           "edition": "finance",
@@ -8995,7 +9063,7 @@
     },
     {
       "name": "Treasury Watch",
-      "url": "https://news.google.com/rss/search?q=(\"US+Treasury\"+OR+\"Treasury+auction\"+OR+\"10-year+yield\"+OR+\"2-year+yield\")+when:2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(\"Treasury%20yields\"%20OR%20\"Treasury%20yield\"%20OR%20\"Treasury%20auction\"%20OR%20\"Treasury%20notes\"%20OR%20\"Treasury%20bonds\"%20OR%20\"10-year%20yield\"%20OR%20\"2-year%20yield\")%20when:2d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "finance",
@@ -9036,7 +9104,7 @@
     },
     {
       "name": "Commodity Trading",
-      "url": "https://news.google.com/rss/search?q=(\"commodity+trading\"+OR+\"futures+market\"+OR+CME+OR+NYMEX+OR+COMEX)+when:2d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=(\"commodity%20trading\"%20OR%20\"commodity%20futures\"%20OR%20\"commodities%20trading\"%20OR%20NYMEX%20OR%20COMEX)%20when:2d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "finance",
@@ -9065,7 +9133,7 @@
     },
     {
       "name": "ECB Watch",
-      "url": "https://news.google.com/rss/search?q=(\"European+Central+Bank\"+OR+ECB+OR+Lagarde)+monetary+policy+when:3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.ecb.europa.eu/rss/press.html",
       "placements": [
         {
           "edition": "finance",
@@ -9077,7 +9145,7 @@
     },
     {
       "name": "BoJ Watch",
-      "url": "https://news.google.com/rss/search?q=(\"Bank+of+Japan\"+OR+BoJ)+monetary+policy+when:3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.boj.or.jp/en/rss/whatsnew.xml",
       "placements": [
         {
           "edition": "finance",
@@ -9089,7 +9157,7 @@
     },
     {
       "name": "BoE Watch",
-      "url": "https://news.google.com/rss/search?q=(\"Bank+of+England\"+OR+BoE)+monetary+policy+when:3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.bankofengland.co.uk/rss/news",
       "placements": [
         {
           "edition": "finance",
@@ -9101,7 +9169,7 @@
     },
     {
       "name": "Global Central Banks",
-      "url": "https://news.google.com/rss/search?q=(\"rate+hike\"+OR+\"rate+cut\"+OR+\"interest+rate+decision\")+central+bank+when:3d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.bis.org/doclist/cbspeeches.rss",
       "placements": [
         {
           "edition": "finance",
@@ -9344,7 +9412,7 @@
     },
     {
       "name": "FX Empire Gold",
-      "url": "https://news.google.com/rss/search?q=site:fxempire.com+gold+when:1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site:fxempire.com%20(intitle:gold%20OR%20intitle:silver)%20when:1d&hl=en-US&gl=US&ceid=US:en",
       "notes": [
         "The /api/v1/.../feed endpoint FX Empire used to expose was deprecated; their generic /feed now returns text/html, not RSS. Google News scoped to site:fxempire.com for gold articles."
       ],
@@ -9371,7 +9439,7 @@
     },
     {
       "name": "FT Energy",
-      "url": "https://news.google.com/rss/search?q=site:ft.com+(oil+OR+gas+OR+energy+OR+LNG+OR+OPEC)+when:1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.ft.com/energy?format=rss",
       "placements": [
         {
           "edition": "energy",
@@ -9527,7 +9595,7 @@
     },
     {
       "name": "Reuters Nasdaq Futures",
-      "url": "https://news.google.com/rss/search?q=site:reuters.com+(Nasdaq+futures+OR+NQ+OR+\"E-mini\")+when:1d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://news.google.com/rss/search?q=site:reuters.com%20(intitle:Nasdaq%20OR%20intitle:\"stock%20futures\")%20when:2d&hl=en-US&gl=US&ceid=US:en",
       "placements": [
         {
           "edition": "ondemand",
@@ -9633,7 +9701,7 @@
     },
     {
       "name": "ECFR",
-      "url": "https://news.google.com/rss/search?q=site:ecfr.eu+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://ecfr.eu/feed/",
       "type": "intl",
       "placements": [
         {
@@ -9698,7 +9766,7 @@
     },
     {
       "name": "GMF",
-      "url": "https://news.google.com/rss/search?q=site:gmfus.org+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.gmfus.org/rss.xml",
       "type": "research",
       "placements": [
         {
@@ -9737,7 +9805,7 @@
     },
     {
       "name": "Lowy Institute",
-      "url": "https://news.google.com/rss/search?q=site:lowyinstitute.org+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.lowyinstitute.org/the-interpreter/rss.xml",
       "type": "research",
       "placements": [
         {
@@ -9750,7 +9818,7 @@
     },
     {
       "name": "Ransomware.live",
-      "url": "https://news.google.com/rss/search?q=site:ransomware.live+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://ransomware.live/rss.xml",
       "type": "cyber",
       "placements": [
         {
@@ -9776,7 +9844,7 @@
     },
     {
       "name": "EU ISS",
-      "url": "https://news.google.com/rss/search?q=site:iss.europa.eu+when:7d&hl=en-US&gl=US&ceid=US:en",
+      "url": "https://www.iss.europa.eu/rss.xml",
       "type": "intl",
       "placements": [
         {
@@ -10765,7 +10833,7 @@
     },
     {
       "name": "Asia-Plus",
-      "url": "https://asiaplustj.info/rss",
+      "url": "https://asiaplus.news/feed/",
       "lang": "ru",
       "fetchInAllLanguages": true,
       "placements": [
@@ -12097,6 +12165,7 @@
       "name": "El País Uruguay",
       "url": "https://news.google.com/rss/search?q=site%3Aelpais.com.uy+when%3A7d&hl=en-US&gl=US&ceid=US%3Aen",
       "lang": "es",
+      "headlineLang": "es",
       "fetchInAllLanguages": true,
       "placements": [
         {
@@ -13397,7 +13466,7 @@
     },
     {
       "name": "Korea Times",
-      "url": "https://www.koreatimes.co.kr/www/rss/rss.xml",
+      "url": "https://feed.koreatimes.co.kr/k/allnews.xml",
       "lang": "en",
       "fetchInAllLanguages": true,
       "placements": [
@@ -17079,9 +17148,12 @@
     },
     {
       "name": "Tages-Anzeiger",
-      "url": "https://www.tagesanzeiger.ch/rss.html",
+      "url": "https://partner-feeds.publishing.tamedia.ch/rss/tagesanzeiger/",
       "lang": "de",
       "fetchInAllLanguages": true,
+      "linkHosts": [
+        "tagesanzeiger.ch"
+      ],
       "placements": [
         {
           "edition": "full",
@@ -17135,7 +17207,7 @@
     },
     {
       "name": "TelQuel",
-      "url": "https://telquel.ma/feed",
+      "url": "https://telquel.ma/feed?format=rss",
       "lang": "fr",
       "fetchInAllLanguages": true,
       "placements": [
@@ -18832,6 +18904,19 @@
           "category": "europe",
           "browserOrder": 259,
           "serverOrder": 259
+        }
+      ]
+    },
+    {
+      "name": "CSIS",
+      "url": "https://news.google.com/rss/search?q=site:csis.org+when:7d&hl=en&gl=US&ceid=US:en",
+      "type": "defense",
+      "placements": [
+        {
+          "edition": "intel",
+          "category": "intel",
+          "browserOrder": 11,
+          "serverOrder": 25
         }
       ]
     }

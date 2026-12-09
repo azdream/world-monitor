@@ -1,5 +1,6 @@
 import { getPersistentCache, setPersistentCache } from '@/services/persistent-cache';
 import { isDesktopRuntime, toApiUrl } from '@/services/runtime';
+import { combineAbortSignals, createTimeoutSignal } from '@/services/timeout-signal';
 import { adoptPrimedBootstrapTier, primedBootstrapTierBudgetUsedMs, resetPrimedBootstrapTierForTests } from '@/services/bootstrap-prefetch';
 import {
   buildBootstrapTransferRumSample,
@@ -132,7 +133,12 @@ export function getHydratedData(key: string): unknown | undefined {
 
 // In-flight coalescing for on-demand keys: a panel and a map layer can both ask
 // for the same key in the same tick, and we want one request, not two.
-const onDemandInflight = new Map<string, Promise<unknown | undefined>>();
+interface OnDemandInflightEntry {
+  promise: Promise<unknown | undefined>;
+  controller: AbortController;
+  waiters: number;
+}
+const onDemandInflight = new Map<string, OnDemandInflightEntry>();
 
 // The on-demand keys `/api/bootstrap?keys=<name>&public=1` will serve without
 // credentials. The ON-DEMAND PORTION cannot drift: this set, the server's
@@ -147,6 +153,10 @@ const onDemandInflight = new Map<string, Promise<unknown | undefined>>();
 // src/services/weather.ts; adding it here would only enable a fetch no caller
 // makes.
 const PUBLIC_ON_DEMAND_BOOTSTRAP_KEYS = new Set(bootstrapTierKeyNames('on-demand'));
+const TIER_KEY_NAMES = {
+  fast: new Set(bootstrapTierKeyNames('fast')),
+  slow: new Set(bootstrapTierKeyNames('slow')),
+} as const;
 
 /**
  * Hydration for keys that ride in NEITHER bootstrap tier (#5300).
@@ -162,7 +172,9 @@ const PUBLIC_ON_DEMAND_BOOTSTRAP_KEYS = new Set(bootstrapTierKeyNames('on-demand
  * #5287. Callers keep their existing RPC fallback for the failure case; this
  * simply gives them a cached path to try first.
  */
-export async function ensureHydrated(key: string): Promise<unknown | undefined> {
+export async function ensureHydrated(key: string, signal?: AbortSignal): Promise<unknown | undefined> {
+  if (signal?.aborted) return undefined;
+
   const hydrated = getHydratedData(key);
   if (hydrated !== undefined) return hydrated;
 
@@ -182,27 +194,73 @@ export async function ensureHydrated(key: string): Promise<unknown | undefined> 
   // fallback", which is exactly what the 401 produced.
   if (!PUBLIC_ON_DEMAND_BOOTSTRAP_KEYS.has(key)) return undefined;
 
-  const existing = onDemandInflight.get(key);
-  if (existing) return existing;
+  let entry = onDemandInflight.get(key);
+  if (!entry) {
+    const controller = new AbortController();
+    const requestSignal = combineAbortSignals([controller.signal, createTimeoutSignal(10_000)]);
+    const created: OnDemandInflightEntry = {
+      controller,
+      waiters: 0,
+      promise: (async () => {
+        try {
+          const resp = await fetch(
+            toApiUrl(`/api/bootstrap?keys=${encodeURIComponent(key)}&public=1`),
+            { credentials: 'omit', signal: requestSignal },
+          );
+          if (!resp.ok) return undefined;
+          const payload = (await resp.json()) as { data?: Record<string, unknown> };
+          return payload.data?.[key];
+        } catch {
+          return undefined;
+        } finally {
+          if (onDemandInflight.get(key)?.controller === controller) {
+            onDemandInflight.delete(key);
+          }
+        }
+      })(),
+    };
+    onDemandInflight.set(key, created);
+    entry = created;
+  }
 
-  const promise = (async () => {
+  entry.waiters += 1;
+  if (!signal) {
     try {
-      const resp = await fetch(
-        toApiUrl(`/api/bootstrap?keys=${encodeURIComponent(key)}&public=1`),
-        { credentials: 'omit', signal: AbortSignal.timeout(10_000) },
-      );
-      if (!resp.ok) return undefined;
-      const payload = (await resp.json()) as { data?: Record<string, unknown> };
-      return payload.data?.[key];
-    } catch {
-      return undefined;
+      return await entry.promise;
     } finally {
-      onDemandInflight.delete(key);
+      entry.waiters -= 1;
     }
-  })();
+  }
 
-  onDemandInflight.set(key, promise);
-  return promise;
+  let onAbort: (() => void) | undefined;
+  let released = false;
+  const releaseWaiter = () => {
+    if (released) return;
+    released = true;
+    entry.waiters -= 1;
+    if (entry.waiters === 0) {
+      if (onDemandInflight.get(key) === entry) {
+        onDemandInflight.delete(key);
+      }
+      entry.controller.abort(signal.reason);
+    }
+  };
+  const aborted = new Promise<undefined>((resolve) => {
+    onAbort = () => {
+      releaseWaiter();
+      resolve(undefined);
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([entry.promise, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
+    if (!released) {
+      released = true;
+      entry.waiters -= 1;
+    }
+  }
 }
 
 export function markBootstrapAsLive(): void {
@@ -250,7 +308,13 @@ async function readCachedTier(tier: 'fast' | 'slow', allowStale = false): Promis
     const cached = await getPersistentCache<Record<string, unknown>>(getTierCacheKey(tier));
     if (!cached?.data || Object.keys(cached.data).length === 0) return null;
     if (!allowStale && Date.now() - cached.updatedAt > BOOTSTRAP_CACHE_MAX_AGE_MS) return null;
-    return { data: cached.data, updatedAt: cached.updatedAt };
+    // A snapshot saved before a key left this tier still holds it. Restoring
+    // that copy would let ensureHydrated serve it as an on-demand read, so
+    // only the keys the tier holds now are restored.
+    const tierKeys = TIER_KEY_NAMES[tier];
+    const data = Object.fromEntries(Object.entries(cached.data).filter(([key]) => tierKeys.has(key)));
+    if (Object.keys(data).length === 0) return null;
+    return { data, updatedAt: cached.updatedAt };
   } catch {
     return null;
   }

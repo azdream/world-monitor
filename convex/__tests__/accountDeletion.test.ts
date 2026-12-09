@@ -4,6 +4,7 @@ import { fileURLToPath } from "node:url";
 import { convexTest } from "convex-test";
 import { afterEach, describe, expect, test, vi } from "vitest";
 import { api, internal } from "../_generated/api";
+import type { MutationCtx } from "../_generated/server";
 import {
   company,
   grantProvisioned,
@@ -17,6 +18,7 @@ import {
   tombstoneUserId,
 } from "../accountDeletion/registry";
 import { PERSONAL_DELETE_TABLES } from "../accountDeletion/batches";
+import { getFeaturesForPlan } from "../lib/entitlements";
 
 const { dodoUpdateMock } = vi.hoisted(() => ({
   dodoUpdateMock: vi.fn(async () => ({ status: "cancelled" })),
@@ -109,6 +111,7 @@ async function makeT() {
       return new Response("gone", { status: 404 });
     }
     if (url.includes("upstash.test")) {
+      if (body.startsWith('["SCAN",')) return Response.json({ result: ["0", []] });
       if (url.includes("/get/")) {
         return Response.json({
           result: JSON.stringify({ issueSlot: "2026-09-21-1200" }),
@@ -193,6 +196,17 @@ async function seedPersonalRow(
       updatedAt: now,
       syncVersion: 1,
     });
+    await ctx.db.insert("userDashboardTabs", {
+      userId,
+      variant: "full",
+      tabId: "tab-abc-def",
+      version: 1,
+      deleted: false,
+      record: { name: "Markets", panels: [{ key: "markets", on: true }] },
+      createdAt: now,
+      updatedAt: now,
+    });
+    await ctx.db.insert("userDashboardTabVersionFloors", { userId, variant: "full", version: 3, updatedAt: now });
     await ctx.db.insert("notificationChannels", {
       userId,
       channelType: "email",
@@ -303,6 +317,8 @@ async function rowsForUser(
   table:
     | "users"
     | "userPreferences"
+    | "userDashboardTabs"
+    | "userDashboardTabVersionFloors"
     | "notificationChannels"
     | "userApiKeys"
     | "entitlements"
@@ -320,6 +336,16 @@ async function rowsForUser(
       case "userPreferences":
         return ctx.db
           .query("userPreferences")
+          .withIndex("by_user_variant", (q) => q.eq("userId", userId))
+          .collect();
+      case "userDashboardTabs":
+        return ctx.db
+          .query("userDashboardTabs")
+          .withIndex("by_user_variant", (q) => q.eq("userId", userId))
+          .collect();
+      case "userDashboardTabVersionFloors":
+        return ctx.db
+          .query("userDashboardTabVersionFloors")
           .withIndex("by_user_variant", (q) => q.eq("userId", userId))
           .collect();
       case "notificationChannels":
@@ -402,6 +428,241 @@ describe("account deletion — eraseConfirmedUser identity", () => {
   });
 });
 
+// Every table in PERSONAL_DELETE_TABLES must actually lose the caller's rows.
+// The registry-parity test below proves a table is LISTED; it cannot prove the
+// walk reaches it. Thirteen of the listed tables had no behavioural coverage
+// at all, and the list grows (agentFeedback, enterpriseMembers,
+// proBusinessUpgradeAdmissions and alertScopeNotices were all appended after
+// the erasure tests were written), so this enumerates the constant instead of
+// naming tables: a table added without a seeder here fails immediately.
+const PERSONAL_ROW_SEEDERS: Record<
+  Exclude<(typeof PERSONAL_DELETE_TABLES)[number], "users">,
+  (ctx: MutationCtx, userId: string, email: string, now: number) => Promise<unknown>
+> = {
+  userPreferences: (ctx, userId, _email, now) => ctx.db.insert("userPreferences", {
+    userId, variant: "coverage", data: { theme: "dark" }, schemaVersion: 1, syncVersion: 1, updatedAt: now,
+  }),
+  userPreferenceWriteRateLimits: (ctx, userId, _email, now) => ctx.db.insert("userPreferenceWriteRateLimits", {
+    userId, windowStart: now, count: 1, updatedAt: now,
+  }),
+  userDashboardTabs: (ctx, userId, _email, now) => ctx.db.insert("userDashboardTabs", {
+    userId, variant: "coverage", tabId: "tab-cov-erage", version: 1, deleted: false,
+    record: { name: "Coverage", panels: [{ key: "markets", on: true }] }, createdAt: now, updatedAt: now,
+  }),
+  userDashboardTabVersionFloors: (ctx, userId, _email, now) => ctx.db.insert("userDashboardTabVersionFloors", {
+    userId, variant: "coverage", version: 1, updatedAt: now,
+  }),
+  emailEngagementEvents: (ctx, userId, _email, now) => ctx.db.insert("emailEngagementEvents", {
+    webhookEventId: `msg-${userId}`, userId, kind: "brief", eventType: "email.clicked", occurredAt: now,
+  }),
+  billingEmailUpdateAttempts: (ctx, userId, _email, now) => ctx.db.insert("billingEmailUpdateAttempts", {
+    userId, attemptedAt: now,
+  }),
+  passReminderSends: (ctx, userId, _email, now) => ctx.db.insert("passReminderSends", {
+    userId, accessUntil: now, sentAt: now,
+  }),
+  notificationChannels: (ctx, userId, email, now) => ctx.db.insert("notificationChannels", {
+    userId, channelType: "email", email, verified: true, linkedAt: now,
+  }),
+  alertRules: (ctx, userId, _email, now) => ctx.db.insert("alertRules", {
+    userId, variant: "full", enabled: true, eventTypes: ["conflict"],
+    sensitivity: "high", channels: ["email"], updatedAt: now,
+  }),
+  telegramPairingTokens: (ctx, userId, _email, now) => ctx.db.insert("telegramPairingTokens", {
+    userId, token: `tok-${userId}`, expiresAt: now + 600_000, used: false,
+  }),
+  userApiKeys: (ctx, userId, _email, now) => ctx.db.insert("userApiKeys", {
+    userId, name: "coverage-key", keyPrefix: "wm_cover1", keyHash: "c".repeat(64), createdAt: now,
+  }),
+  embedKeys: (ctx, userId, _email, now) => ctx.db.insert("embedKeys", {
+    userId, name: "coverage-embed", keyPrefix: "wme_cover", keyHash: "d".repeat(64), createdAt: now,
+  }),
+  mcpProTokens: (ctx, userId, _email, now) => ctx.db.insert("mcpProTokens", {
+    userId, clientId: "client_coverage", name: "coverage-token", createdAt: now,
+  }),
+  userReferralCodes: (ctx, userId, _email, now) => ctx.db.insert("userReferralCodes", {
+    userId, code: `ref-${userId}`, createdAt: now,
+  }),
+  userReferralCredits: (ctx, userId, email, now) => ctx.db.insert("userReferralCredits", {
+    referrerUserId: userId, refereeEmail: `referee-${email}`, createdAt: now,
+  }),
+  entitlements: (ctx, userId, _email, now) => ctx.db.insert("entitlements", {
+    userId, planKey: "free", features: getFeaturesForPlan("free"), validUntil: now + 86_400_000, updatedAt: now,
+  }),
+  aiRoutingPolicies: (ctx, userId, _email, now) => ctx.db.insert("aiRoutingPolicies", {
+    userId, allowedProviders: ["openrouter"], reason: "coverage", updatedAt: now,
+  }),
+  apiUsageRollups: (ctx, userId, _email, now) => ctx.db.insert("apiUsageRollups", {
+    userId, planKey: "api_starter", dimension: "api_daily_requests", windowKey: "2026-01-01",
+    windowStart: now, windowEnd: now + 86_400_000, limit: 1000, usage: 1, usageRatio: 0.001,
+    source: "coverage", sourceFreshAt: now, computedAt: now,
+  }),
+  apiPlanLimitNotices: (ctx, userId, _email, now) => ctx.db.insert("apiPlanLimitNotices", {
+    userId, planKey: "api_starter", dimension: "api_daily_requests", state: "warning",
+    windowKey: "2026-01-01", usage: 900, limit: 1000, usageRatio: 0.9, current: true,
+    firstSeenAt: now, lastSeenAt: now, emailStatus: "pending", ctaKind: "checkout",
+  }),
+  checkoutAdmissions: (ctx, userId, _email, now) => ctx.db.insert("checkoutAdmissions", {
+    userId, windowStart: now, count: 1,
+  }),
+  checkoutSessionEvents: (ctx, userId, _email, now) => ctx.db.insert("checkoutSessionEvents", {
+    userId, productId: "pdt_coverage", anonymous: false, occurredAt: now,
+  }),
+  checkoutRecoveryEmails: (ctx, userId, _email, now) => ctx.db.insert("checkoutRecoveryEmails", {
+    userId, step: "d1", episodeAt: now, productId: "pdt_coverage", status: "sent", claimedAt: now, sentAt: now,
+  }),
+  followedCountriesUserMeta: (ctx, userId, _email, now) => ctx.db.insert("followedCountriesUserMeta", {
+    userId, count: 1, updatedAt: now,
+  }),
+  agentFeedback: (ctx, userId, _email, now) => ctx.db.insert("agentFeedback", {
+    kind: "bug", surfaceType: "mcp_tool", surfaceName: "get_coverage", summary: "coverage row",
+    redacted: false, fingerprint: "f".repeat(64), retryKey: "a".repeat(64),
+    reporterKey: `principal:${userId}`, authKind: "keyed", principalId: userId,
+    status: "received", receivedAt: now, updatedAt: now,
+  }),
+  // Use a former invite address so the current email cleanup cannot erase this seat.
+  enterpriseMembers: async (ctx, userId, email, now) => {
+    const accountId = await ctx.db.insert("enterpriseAccounts", {
+      name: "Coverage Corp", contractStart: now, contractEnd: now + 86_400_000,
+      dailyRequestAllowance: 1000, perMinuteBurst: 60,
+      monthlyInputTokens: 1_000_000, monthlyOutputTokens: 1_000_000,
+      overagePerThousandRequestsUsd: 1, overagePerMillionInputTokensUsd: 1,
+      overagePerMillionOutputTokensUsd: 1, breakerMultiple: 2, seatCap: 5,
+      allowedProviders: ["openrouter"], createdAt: now, updatedAt: now,
+    });
+    return ctx.db.insert("enterpriseMembers", {
+      accountId, userId, email: `invite-${email}`, status: "active", role: "member", updatedAt: now,
+    });
+  },
+  proBusinessUpgradeAdmissions: (ctx, userId, _email, now) => ctx.db.insert("proBusinessUpgradeAdmissions", {
+    userId, windowStart: now, count: 1,
+  }),
+  alertScopeNotices: async (ctx, userId, _email, now) => {
+    const ruleId = await ctx.db.insert("alertRules", {
+      userId, variant: "scope", enabled: true, eventTypes: ["conflict"],
+      sensitivity: "high", channels: ["email"], updatedAt: now,
+    });
+    return ctx.db.insert("alertScopeNotices", {
+      userId, ruleId, variant: "scope", outcome: "scoped", countries: ["US"], createdAt: now,
+      emailStatus: "pending",
+    });
+  },
+  investigationVotes: (ctx, userId, _email, now) => ctx.db.insert("investigationVotes", {
+    investigationId: "inv_deletion_test",
+    userId,
+    principalKey: `human:${userId}`,
+    voterKind: "human",
+    verdict: "signal",
+    clientRequestId: `req_del_${userId}`,
+    createdAt: now,
+    updatedAt: now,
+  }),
+  investigationSubscriptions: (ctx, userId, _email, now) => ctx.db.insert("investigationSubscriptions", {
+    investigationId: "inv_deletion_test",
+    userId,
+    createdAt: now,
+    updatedAt: now,
+  }),
+  digestTrials: (ctx, userId, _email, now) => ctx.db.insert("digestTrials", {
+    userId,
+    startedAt: now,
+    endsAt: now + 7 * 24 * 60 * 60 * 1000,
+    source: "d0",
+  }),
+  lifecycleEnrollments: (ctx, userId, _email, now) => ctx.db.insert("lifecycleEnrollments", {
+    userId,
+    cohort: "treatment",
+    enrolledAt: now,
+    emailVerifiedAt: now,
+  }),
+  lifecycleEmails: (ctx, userId, email, now) => ctx.db.insert("lifecycleEmails", {
+    userId,
+    stage: "s0",
+    status: "claimed",
+    claimedAt: now,
+    payload: {
+      to: email,
+      subject: "Welcome to WorldMonitor",
+      html: "<p>Welcome</p>",
+      text: "Welcome",
+      unsubscribeUrl: null,
+    },
+  }),
+};
+
+const SEEDED_PERSONAL_TABLES = PERSONAL_DELETE_TABLES.filter((table) => table !== "users");
+
+type AccountDeletionTest = Awaited<ReturnType<typeof makeT>>;
+
+async function personalRows(t: AccountDeletionTest, userId: string) {
+  return t.run(async (ctx) => {
+    const tables = [];
+    for (const table of PERSONAL_DELETE_TABLES) {
+      const rows = await ctx.db.query(table).collect();
+      tables.push({
+        table,
+        rows: rows.filter((row) => {
+          if ("referrerUserId" in row) return row.referrerUserId === userId;
+          if ("principalId" in row) return row.principalId === userId;
+          return "userId" in row && row.userId === userId;
+        }),
+      });
+    }
+    return tables;
+  });
+}
+
+async function seedEveryPersonalTable(
+  t: AccountDeletionTest,
+  userId: string,
+  email: string,
+) {
+  const now = Date.now();
+  await t.run(async (ctx) => {
+    for (const table of SEEDED_PERSONAL_TABLES) {
+      await PERSONAL_ROW_SEEDERS[table](ctx, userId, email, now);
+    }
+  });
+}
+
+describe("account deletion erases every personal table", () => {
+  test("the seeder map covers PERSONAL_DELETE_TABLES exactly", () => {
+    // The point of the suite: a table appended to the walk without a row here
+    // would otherwise be "covered" by a test that never stores anything in it.
+    expect(Object.keys(PERSONAL_ROW_SEEDERS).sort()).toEqual([...SEEDED_PERSONAL_TABLES].sort());
+  });
+
+  test("self-delete empties every personal table for the caller and no one else", async () => {
+    const t = await makeT();
+    await seedUser(t, USER_A);
+    await seedUser(t, USER_B);
+    await seedEveryPersonalTable(t, USER_A.subject, USER_A.email);
+    await seedEveryPersonalTable(t, USER_B.subject, USER_B.email);
+
+    const caller = await personalRows(t, USER_A.subject);
+    const other = await personalRows(t, USER_B.subject);
+    for (const account of [caller, other]) {
+      expect(account.filter(({ rows }) => rows.length === 0).map(({ table }) => table)).toEqual([]);
+    }
+
+    await t.withIdentity(USER_A).action(api.accountDeletion.erase.requestAccountDeletion, {});
+    await drainErase(t);
+
+    await t.run(async (ctx) => {
+      for (const { table, rows } of caller) {
+        for (const row of rows) {
+          expect(await ctx.db.get(row._id), table).toBeNull();
+        }
+      }
+      for (const { table, rows } of other) {
+        for (const row of rows) {
+          expect(await ctx.db.get(row._id), table).toEqual(row);
+        }
+      }
+    });
+  });
+});
+
 describe("account deletion — Convex cascade", () => {
   test("self-delete erases the caller only and retains billing evidence", async () => {
     const t = await makeT();
@@ -437,6 +698,8 @@ describe("account deletion — Convex cascade", () => {
 
     expect(await rowsForUser(t, "users", USER_A.subject)).toHaveLength(0);
     expect(await rowsForUser(t, "userPreferences", USER_A.subject)).toHaveLength(0);
+    expect(await rowsForUser(t, "userDashboardTabs", USER_A.subject)).toHaveLength(0);
+    expect(await rowsForUser(t, "userDashboardTabVersionFloors", USER_A.subject)).toHaveLength(0);
     expect(await rowsForUser(t, "notificationChannels", USER_A.subject)).toHaveLength(0);
     expect(await rowsForUser(t, "userApiKeys", USER_A.subject)).toHaveLength(0);
     expect(await rowsForUser(t, "entitlements", USER_A.subject)).toHaveLength(0);
@@ -448,6 +711,8 @@ describe("account deletion — Convex cascade", () => {
 
     expect(await rowsForUser(t, "users", USER_B.subject)).toHaveLength(1);
     expect(await rowsForUser(t, "userPreferences", USER_B.subject)).toHaveLength(1);
+    expect(await rowsForUser(t, "userDashboardTabs", USER_B.subject)).toHaveLength(1);
+    expect(await rowsForUser(t, "userDashboardTabVersionFloors", USER_B.subject)).toHaveLength(1);
     expect(await rowsForUser(t, "followedCountries", USER_B.subject)).toHaveLength(1);
     expect(await rawCountryCount(t, "US")).toBe(1);
 
@@ -849,6 +1114,7 @@ describe("account deletion — external side effects", () => {
     expect(dodoUpdateMock).toHaveBeenCalledWith("sub_erase_dodo", { status: "cancelled" });
     expect(fetchCalls.some((call) => call.includes("api.clerk.com/v1/users/user_deletion_a"))).toBe(true);
     expect(fetchCalls.some((call) => call.includes("entitlements:test:user_deletion_a"))).toBe(true);
+    expect(fetchCalls.some((call) => call.includes("mcp:eligible-user:user_deletion_a"))).toBe(true);
     expect(fetchCalls.some((call) => call.includes(`pro-mcp-token-neg:${String(tokenId)}`))).toBe(true);
     expect(fetchCalls.some((call) => call.includes("brief:latest:user_deletion_a"))).toBe(true);
     expect(fetchCalls.some((call) => call.includes("wm:notif:sent:v1:user_deletion_a"))).toBe(true);
@@ -856,6 +1122,7 @@ describe("account deletion — external side effects", () => {
     const pipeline = fetchCalls.find((call) => call.includes("brief:l10n:user_deletion_a:2026-09-21-1200"));
     const commands = JSON.parse(pipeline?.slice(pipeline.indexOf("[")) ?? "[]") as string[][];
     const delIndex = (key: string) => commands.findIndex((cmd) => cmd[0] === "DEL" && cmd[1] === key);
+    expect(delIndex("mcp:eligible-user:user_deletion_a")).toBeGreaterThanOrEqual(0);
     expect(delIndex("brief:l10n:user_deletion_a:2026-09-21-1200")).toBeGreaterThanOrEqual(0);
     expect(delIndex("brief:user_deletion_a:2026-09-21-1200")).toBeGreaterThanOrEqual(0);
     // Every slot in the per-user index is deleted, not only the latest one.

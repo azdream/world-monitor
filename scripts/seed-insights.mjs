@@ -36,6 +36,7 @@ import {
   synthesisSystemPrompt,
   synthesisUserPrompt,
   synthesisRejectionFeedback,
+  attributeLowCredibilityClaim,
 } from './_insights-brief.mjs';
 import {
   INSIGHTS_COMPOSER_THREW,
@@ -396,7 +397,7 @@ async function generateLegacySingleHeadlineBrief(topStories, { callBudgetMs } = 
     if (BRIEF_VALIDATOR_MODE === 'enforce') {
       console.warn(`  [brief_hallucination ENFORCE] dropped LLM summary: invented "${hallucinated}" not in headline; fell back to headline`);
       return {
-        worldBrief: topHeadline,
+        worldBrief: attributeLowCredibilityClaim(briefCluster, topHeadline),
         briefProvider: `${llmResult.provider}+headline-fallback`,
         briefModel: llmResult.model,
         worldBriefSources,
@@ -406,7 +407,7 @@ async function generateLegacySingleHeadlineBrief(topStories, { callBudgetMs } = 
     console.warn(`  [brief_hallucination SHADOW] would have dropped LLM summary: invented "${hallucinated}" not in headline`);
   }
   return {
-    worldBrief: llmResult.text,
+    worldBrief: attributeLowCredibilityClaim(briefCluster, llmResult.text),
     briefProvider: llmResult.provider,
     briefModel: llmResult.model,
     worldBriefSources,
@@ -790,7 +791,7 @@ function buildImportanceObservability(clusters, topStories) {
   };
 }
 
-async function warmDigestCache(language = 'en') {
+export async function warmDigestCache(language = 'en') {
   const apiBase = process.env.API_BASE_URL || 'https://api.worldmonitor.app';
   const headers = {
     'User-Agent': CHROME_UA,
@@ -803,6 +804,11 @@ async function warmDigestCache(language = 'en') {
       signal: AbortSignal.timeout(30_000),
     });
     if (resp.ok) {
+      const fallbackLang = resp.headers?.get?.('X-Digest-Fallback-Lang');
+      if (fallbackLang && fallbackLang !== language) {
+        console.warn(`  Digest warm returned ${fallbackLang} fallback for ${language}; ignoring for ${language} coverage`);
+        return null;
+      }
       const digest = await resp.json();
       if (isAcceptableDigest(digest)) {
         console.log(`  ${language} digest cache warmed via RPC`);

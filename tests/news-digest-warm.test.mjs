@@ -22,7 +22,7 @@ const {
 } = require('../scripts/lib/news-digest-warm.cjs');
 
 const cells = JSON.parse(readFileSync(join(root, 'scripts/shared/news-digest-warm-cells.json'), 'utf8'));
-const catalog = JSON.parse(readFileSync(join(root, 'shared/news-catalog.json'), 'utf8'));
+const catalog = JSON.parse(readFileSync(join(root, 'scripts/shared/news-catalog.json'), 'utf8'));
 const editions = JSON.parse(readFileSync(join(root, 'scripts/shared/news-digest-editions.json'), 'utf8'));
 
 const coverage = (overrides = {}) => ({
@@ -195,6 +195,19 @@ describe('heartbeat', () => {
   it('withholds the heartbeat when most cells failed or there were none', () => {
     assert.equal(shouldPublishDigestWarmHeartbeat(summary(['fresh', 'failed', 'failed'])), false);
     assert.equal(shouldPublishDigestWarmHeartbeat(summary([])), false);
+  });
+
+  it('health budget survives a cycle that a relay restart killed (#11970)', async () => {
+    // Three missed cycles, plus the cycle a restart starts over: restarts at
+    // 05:48, 05:53 and 06:04 each killed a cycle partway, so the next heartbeat
+    // came 53.5 min after the last against a 51-minute budget (WORLDMONITOR-1GC).
+    const { __testing__ } = await import('../api/health.js');
+    const { maxStaleMin } = __testing__.SEED_META.newsDigestWarmRelayHeartbeat;
+    const restartedCycleMs = DIGEST_WARM_SPREAD_MS + DIGEST_WARM_REQUEST_TIMEOUT_MS;
+    assert.ok(
+      maxStaleMin * 60_000 >= 3 * DIGEST_WARM_INTERVAL_MS + restartedCycleMs,
+      `maxStaleMin ${maxStaleMin} must cover three intervals plus one cycle`,
+    );
   });
 
   it('is the key health probes, with the activation marker health softens on', () => {

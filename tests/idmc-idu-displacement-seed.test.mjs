@@ -108,6 +108,46 @@ describe('buildEvents', () => {
   });
 });
 
+describe('calendar displacement dates', () => {
+  function dated(displacementDate, nowMs) {
+    const events = normalizeEvents([
+      row({
+        id: displacementDate,
+        displacement_date: displacementDate,
+        figure: '6000',
+        created_at: `${displacementDate}T00:00:00Z`,
+      }),
+    ], { nowMs });
+    return { events, countries: summarizeCountries(events, { nowMs }) };
+  }
+
+  it('keeps a real date, including a leap day, on the event and the country total', () => {
+    for (const [displacementDate, now] of [
+      ['2026-02-28', '2026-03-15T12:00:00Z'],
+      ['2024-02-29', '2024-03-15T12:00:00Z'],
+    ]) {
+      const nowMs = Date.parse(now);
+      const { events, countries } = dated(displacementDate, nowMs);
+      assert.deepEqual(events.map((event) => event.displacementDate), [displacementDate]);
+      assert.equal(countries[0].displaced30d, 6000);
+      assert.equal(countries[0].latestDisplacementDate, displacementDate);
+    }
+  });
+
+  it('drops a date that is not a calendar day before it enters a country total', () => {
+    for (const [displacementDate, now] of [
+      ['2026-02-30', '2026-03-15T12:00:00Z'],
+      ['2025-02-29', '2025-03-15T12:00:00Z'],
+      ['2026-04-31', '2026-05-15T12:00:00Z'],
+      ['2026-13-01', '2027-01-15T12:00:00Z'],
+    ]) {
+      const { events, countries } = dated(displacementDate, Date.parse(now));
+      assert.deepEqual(events, [], displacementDate);
+      assert.deepEqual(countries, [], displacementDate);
+    }
+  });
+});
+
 describe('summarizeCountries', () => {
   const events = (rows) => normalizeEvents(rows, { nowMs: NOW });
 
@@ -274,6 +314,22 @@ describe('fetchIduDisplacement', () => {
       const agent = h.get('user-agent') ?? '';
       assert.ok(agent && !/mozilla|chrome|safari|worldmonitor/i.test(agent), `User-Agent ${agent}`);
     }
+  });
+
+  it('sends a bare HTTP-client agent, since HDX challenges one wrapped in a product name', async () => {
+    const headers = [];
+    // HDX's rule as probed 2026-12-06 from Node fetch: "python-requests/2.32.3" and
+    // "curl/8.7.1" pass search and download; "IDU-Displacement-Seeder/1.0 (compatible;
+    // python-requests/2.32.3)" gets a 202 WAF challenge on both, which left the seed
+    // stale from about 2026-11-25.
+    const bare = () => /^(python-requests|curl|wget)\/[\d.]+$/i.test(headers.at(-1).get('user-agent') ?? '');
+    const challenge = () => new Response(null, { status: 202, headers: { 'x-amzn-waf-action': 'challenge' } });
+    stub([pkg('sdn')], { 'https://data.humdata.org/dl/sdn.csv': () => (bare() ? new Response(csv([row()])) : challenge()) }, {
+      headers,
+      search: () => (bare() ? Response.json({ success: true, result: { count: 1, results: [pkg('sdn')] } }) : challenge()),
+    });
+    const data = await fetchIduDisplacement({ nowMs: NOW });
+    assert.deepEqual(data.countries.map((c) => c.countryCode), ['SDN']);
   });
 
   it('reports the HDX bot challenge instead of an empty-JSON parse error, without retrying it', async () => {

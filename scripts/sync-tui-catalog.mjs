@@ -48,7 +48,7 @@ const CHANNELS_TS = resolve(root, 'src/services/live-channels.ts');
 const WEBCAMS_TS = resolve(root, 'src/components/LiveWebcamsPanel.ts');
 const TOPO_JSON = resolve(root, 'public/data/countries-110m.json');
 const TOPO_50M_JSON = resolve(root, 'public/data/countries-50m.json');
-const UN_TO_ISO2 = resolve(root, 'shared/un-to-iso2.json');
+const UN_TO_ISO2 = resolve(root, 'scripts/shared/un-to-iso2.json');
 
 // Map raster: equirectangular, 2 dots per column and 4 per row of braille.
 export const MAP = { width: 480, height: 200, lonMin: -180, lonMax: 180, latMin: -58, latMax: 84 };
@@ -269,6 +269,9 @@ export function buildStaticLayers() {
     id: c.id,
     name: c.name,
     points: c.points.map(([lon, lat]) => pt(lon, lat)),
+    segments: c.segments && c.segments.length > 1
+      ? c.segments.map((seg) => seg.map(([lon, lat]) => pt(lon, lat)))
+      : undefined,
     major: c.major || undefined,
     rfsYear: c.rfsYear,
     capacityTbps: c.capacityTbps,
@@ -408,7 +411,7 @@ export function buildCatalog({ channelsSource, webcamsSource, topo, topo50m, unT
       'src/components/LiveWebcamsPanel.ts',
       'src/config/geo-map.ts, geo.ts, airports.ts, ports.ts, military-bases.ts, ai-datacenters.ts, irradiators.ts, trade-routes.ts, chokepoint-registry.ts, finance-geo.ts, tech-geo.ts, commodity-geo.ts, gulf-fdi.ts, ai-research-labs.ts, startup-ecosystems.ts, tech-companies.ts, commodity-miners.ts',
       'shared/pipelines-data.ts',
-      'shared/un-to-iso2.json',
+      'scripts/shared/un-to-iso2.json',
       'public/data/countries-110m.json',
       'public/data/countries-50m.json',
     ],

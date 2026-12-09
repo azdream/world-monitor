@@ -1,11 +1,12 @@
 import { CHROME_UA } from './constants';
-import { isModelUsable, isProviderAvailable, recordModelFailure, recordModelSuccess } from './llm-health';
+import { isModelUsable, isProviderAvailable, isProviderKnownOffline, recordModelFailure, recordModelSuccess } from './llm-health';
 import { sanitizeForPrompt } from './llm-sanitize.js';
 import { buildLlmCallEvent, deliverUsageEvents, type LlmCallEvent } from './usage';
 import {
   ANTHROPIC_MESSAGES_URL,
   AnthropicIncompleteError,
   AnthropicRefusalError,
+  AnthropicTruncatedError,
   anthropicComplete,
   anthropicStream,
   getAnthropicApiKey,
@@ -54,7 +55,8 @@ const PROVIDER_CHAIN = [
 
 // Providers that are never in the default chain. A caller reaches them only by
 // naming them: an explicit provider, a providerOrder entry, or a customer AI
-// routing policy (server/_shared/ai-routing-policy.ts).
+// routing policy (server/_shared/ai-routing-policy.ts). The user-text profile
+// names anthropic as its independent fallback (USER_TEXT_FALLBACK_PROVIDER).
 const OPT_IN_PROVIDERS = ['anthropic'] as const;
 
 export type LlmProviderName = typeof PROVIDER_CHAIN[number] | typeof OPT_IN_PROVIDERS[number];
@@ -107,6 +109,8 @@ function isLocalDeployment(): boolean {
 // timeout but NOT the routing: OpenRouter free-routed its calls to backends 4-7x
 // slower than the timeout allowed, and every market_implications run failed. One
 // source of truth so a consumer cannot pick up the timeout without the routing.
+
+let warnedGenericModelMissing = false;
 
 export function getProviderCredentials(
   provider: string,
@@ -176,14 +180,25 @@ export function getProviderCredentials(
     };
   }
 
-  // Generic OpenAI-compatible endpoint via LLM_API_URL/LLM_API_KEY/LLM_MODEL
+  // Generic OpenAI-compatible endpoint via LLM_API_URL/LLM_API_KEY/LLM_MODEL.
+  // There is no default model: the old gpt-3.5-turbo fallback is retired at
+  // OpenAI and unknown to Ollama and vLLM, so every request failed without
+  // naming the cause. The forecast seeder requires all three the same way.
   if (provider === 'generic') {
     const apiUrl = process.env.LLM_API_URL;
     const apiKey = process.env.LLM_API_KEY;
     if (!apiUrl || !apiKey) return null;
+    const model = overrides.model || process.env.LLM_MODEL;
+    if (!model) {
+      if (!warnedGenericModelMissing) {
+        warnedGenericModelMissing = true;
+        console.warn('[llm:generic] LLM_API_URL is set but LLM_MODEL is empty; skipping the generic provider until LLM_MODEL names the model to call');
+      }
+      return null;
+    }
     return {
       apiUrl,
-      model: overrides.model || process.env.LLM_MODEL || 'gpt-3.5-turbo',
+      model,
       headers: {
         'Authorization': `Bearer ${apiKey}`,
         'Content-Type': 'application/json',
@@ -280,6 +295,16 @@ export interface LlmCallOptions {
   retryOnLengthLimit?: boolean;
   /** Customer AI routing restriction; see LlmRoutingPolicy. Null/undefined = unrestricted. */
   routingPolicy?: LlmRoutingPolicy | null;
+  /** Optional caller abort signal (e.g. req.signal); stops provider fetches on client disconnect. */
+  signal?: AbortSignal;
+  /** Called once a provider accepts a completion request with HTTP success (billable work started). */
+  onProviderAccepted?: () => void;
+  /**
+   * Wall-clock an OpenRouter attempt leaves for a later provider on another
+   * origin. Defaults to INDEPENDENT_FALLBACK_RESERVE_MS; a profile whose
+   * fallback needs longer to answer raises it.
+   */
+  independentFallbackReserveMs?: number;
 }
 
 export interface LlmCallResult {
@@ -319,7 +344,45 @@ function normalizeFinishReason(finishReason: string | null): string | null {
   return normalized || null;
 }
 
-function isLengthLimitedCompletion(
+// Finish reasons that mean the model ended its answer on its own terms.
+const NORMAL_FINISH_REASONS = new Set([
+  'stop',
+  'end_turn',
+  'stop_sequence',
+  'tool_calls',
+  'function_call',
+]);
+
+// A provider safety filter or model refusal cut the answer; the text sent so
+// far is not a finished answer (OpenRouter relays Gemini SAFETY as content_filter).
+const REFUSAL_FINISH_REASONS = new Set([
+  'content_filter',
+  'safety',
+  'recitation',
+  'blocklist',
+  'prohibited_content',
+  'spii',
+  'image_safety',
+  'refusal',
+]);
+
+type StreamTermination = 'complete' | 'length' | 'refusal' | 'truncated';
+
+function classifyOpenAiStreamTermination(
+  providerDone: boolean,
+  finishReason: string | null,
+): StreamTermination {
+  if (finishReason !== null) {
+    if (TOKEN_LIMIT_FINISH_REASONS.has(finishReason)) return 'length';
+    if (REFUSAL_FINISH_REASONS.has(finishReason)) return 'refusal';
+    return NORMAL_FINISH_REASONS.has(finishReason) ? 'complete' : 'truncated';
+  }
+  return providerDone ? 'complete' : 'truncated';
+}
+
+// Exported for callers that fetch a provider directly instead of through
+// callLlm (summarize-article's unrestricted path).
+export function isLengthLimitedCompletion(
   finishReason: string | null,
   completionTokens: number,
   maxTokens: number,
@@ -367,8 +430,45 @@ export function resolveProviderChain(opts: {
 // free. An operator who names it in LLM_REASONING_PROVIDER still gets it.
 const USER_TEXT_EXCLUDED_PROVIDERS: readonly LlmProviderName[] = ['openrouter-free-backup'];
 
-function fallbackProviders(provider: LlmProviderName, excluded: readonly LlmProviderName[]): LlmProviderName[] {
+// The free gemma leg is rate-limited upstream almost always, and an OpenRouter
+// 402 (account out of credit) fails every OpenRouter model at once, so user
+// text falls back to the direct Anthropic API right after the primary (#12181).
+// Haiku answers a deduct-situation prompt in ~8.5s p50, ~12s p95: the same
+// ~3k-character answer as DeepSeek, at ~1.9x the tokens. The completion path
+// therefore leaves it 10s, capping the paid leg at 12s of deduct's 22s (3 of
+// 186 paid answers took longer). The stream has no wall-clock deadline, so it
+// can afford Sonnet.
+const USER_TEXT_FALLBACK_PROVIDER = 'anthropic' satisfies LlmProviderName;
+const USER_TEXT_FALLBACK_MODEL = 'claude-haiku-5-5';
+const USER_TEXT_STREAM_FALLBACK_MODEL = 'claude-sonnet-5-5';
+const USER_TEXT_FALLBACK_RESERVE_MS = 10_000;
+
+function fallbackProviders(provider: LlmProviderName, excluded: readonly LlmProviderName[] = []): LlmProviderName[] {
   return PROVIDER_CHAIN.filter((p) => p !== provider && !excluded.includes(p));
+}
+
+function userTextProviderOrder(provider: LlmProviderName): LlmProviderName[] {
+  const rest = fallbackProviders(provider, USER_TEXT_EXCLUDED_PROVIDERS);
+  return provider === USER_TEXT_FALLBACK_PROVIDER ? [provider, ...rest] : [provider, USER_TEXT_FALLBACK_PROVIDER, ...rest];
+}
+
+function resolveProfileProvider(providerEnv: string, defaultProvider: LlmProviderName): LlmProviderName {
+  const envProvider = process.env[providerEnv];
+  if (envProvider && PROVIDER_SET.has(envProvider)) return envProvider as LlmProviderName;
+  if (envProvider) console.warn(`[llm] ${providerEnv}="${envProvider}" is not a known provider; falling back to "${defaultProvider}"`);
+  return defaultProvider;
+}
+
+/** Model overrides for a profile: the operator's model for the primary, plus the user-text fallback model. */
+function profileModelOverrides(
+  provider: LlmProviderName,
+  model: string | undefined,
+  fallbackModel: string | undefined,
+): Partial<Record<LlmProviderName, string>> | undefined {
+  const overrides: Partial<Record<LlmProviderName, string>> = {};
+  if (fallbackModel && provider !== USER_TEXT_FALLBACK_PROVIDER) overrides[USER_TEXT_FALLBACK_PROVIDER] = fallbackModel;
+  if (model) overrides[provider] = model;
+  return Object.keys(overrides).length > 0 ? overrides : undefined;
 }
 
 function callLlmProfile(
@@ -376,19 +476,15 @@ function callLlmProfile(
   providerEnv: string,
   modelEnv: string,
   defaultProvider: LlmProviderName,
-  excluded: readonly LlmProviderName[] = [],
+  userText = false,
 ): Promise<LlmCallResult | null> {
-  const envProvider = process.env[providerEnv];
-  const provider = (envProvider && PROVIDER_SET.has(envProvider) ? envProvider : (() => {
-    if (envProvider) console.warn(`[llm] ${providerEnv}="${envProvider}" is not a known provider; falling back to "${defaultProvider}"`);
-    return defaultProvider;
-  })()) as LlmProviderName;
-  const model = process.env[modelEnv];
-  const remaining = fallbackProviders(provider, excluded);
+  const provider = resolveProfileProvider(providerEnv, defaultProvider);
+  const withFallback = userText && !opts.routingPolicy;
   return callLlm({
+    ...(withFallback && getAnthropicApiKey() ? { independentFallbackReserveMs: USER_TEXT_FALLBACK_RESERVE_MS } : {}),
     ...opts,
-    providerOrder: [provider, ...remaining],
-    modelOverrides: model ? { [provider]: model } as Partial<Record<LlmProviderName, string>> : undefined,
+    providerOrder: userText ? userTextProviderOrder(provider) : [provider, ...fallbackProviders(provider)],
+    modelOverrides: profileModelOverrides(provider, process.env[modelEnv], withFallback ? USER_TEXT_FALLBACK_MODEL : undefined),
   });
 }
 
@@ -406,7 +502,7 @@ export const callLlmTool = (opts: Omit<LlmCallOptions, 'providerOrder' | 'modelO
  * budget on hidden reasoning tokens and return empty content (#4983).
  */
 export const callLlmReasoning = (opts: Omit<LlmCallOptions, 'providerOrder' | 'modelOverrides'>) =>
-  callLlmProfile({ enableReasoning: true, ...opts }, 'LLM_REASONING_PROVIDER', 'LLM_REASONING_MODEL', 'openrouter', USER_TEXT_EXCLUDED_PROVIDERS);
+  callLlmProfile({ enableReasoning: true, ...opts }, 'LLM_REASONING_PROVIDER', 'LLM_REASONING_MODEL', 'openrouter', true);
 
 // enableReasoning defaults to ON here (the stream is the reasoning profile);
 // a caller with a small max_tokens budget opts out, as callLlmReasoning
@@ -430,16 +526,13 @@ export type LlmStreamOptions = Omit<LlmCallOptions, 'stripThinkingTags' | 'valid
  * Returns null if no provider is available.
  */
 export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<Uint8Array> {
-  const envProvider = process.env.LLM_REASONING_PROVIDER;
-  const provider = (envProvider && PROVIDER_SET.has(envProvider) ? envProvider : 'openrouter') as LlmProviderName;
-  const model = process.env.LLM_REASONING_MODEL;
-  const remaining = fallbackProviders(provider, USER_TEXT_EXCLUDED_PROVIDERS);
+  const provider = resolveProfileProvider('LLM_REASONING_PROVIDER', 'openrouter');
   const providerOrder = opts.routingPolicy
     ? resolveProviderChain({ routingPolicy: opts.routingPolicy })
-    : [provider, ...remaining];
-  const modelOverrides = model && !opts.routingPolicy
-    ? { [provider]: model } as Partial<Record<LlmProviderName, string>>
-    : undefined;
+    : userTextProviderOrder(provider);
+  const modelOverrides = opts.routingPolicy
+    ? undefined
+    : profileModelOverrides(provider, process.env.LLM_REASONING_MODEL, USER_TEXT_STREAM_FALLBACK_MODEL);
 
   const {
     messages: rawMessages,
@@ -538,6 +631,7 @@ export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<U
         };
 
         let hasContent = false;
+        let finishReason: string | null = null;
         try {
           if (providerName === 'anthropic') {
             for await (const delta of anthropicStream({
@@ -557,6 +651,11 @@ export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<U
               emit({ delta });
             }
             clearTimeout(timeoutId);
+            if (streamClosed) {
+              if (hasContent) record(false, 'truncated');
+              await flushLlmEvents(events);
+              return;
+            }
             if (hasContent) {
               record(true);
               emit({ done: true });
@@ -605,6 +704,28 @@ export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<U
           let buf = '';
           let providerDone = false;
 
+          const parseLine = (line: string): { delta?: string } => {
+            if (!line.startsWith('data: ')) return {};
+            const payload = line.slice(6).trim();
+            if (payload === '[DONE]') { providerDone = true; return {}; }
+            try {
+              const chunk = JSON.parse(payload) as {
+                error?: unknown;
+                choices?: Array<{ delta?: { content?: string }; finish_reason?: string | null }>;
+              };
+              if (chunk.error != null) {
+                finishReason = 'error';
+                providerDone = true;
+                return {};
+              }
+              const chunkFinishReason = normalizeFinishReason(chunk.choices?.[0]?.finish_reason ?? null);
+              if (chunkFinishReason) finishReason = chunkFinishReason;
+              const delta = chunk.choices?.[0]?.delta?.content;
+              return delta ? { delta } : {};
+            } catch { /* malformed chunk — skip */ }
+            return {};
+          };
+
           while (!streamClosed && !providerDone) {
             const { done, value } = await reader.read();
             if (done) break;
@@ -612,37 +733,53 @@ export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<U
             const lines = buf.split('\n');
             buf = lines.pop() ?? '';
             for (const line of lines) {
-              if (!line.startsWith('data: ')) continue;
-              const payload = line.slice(6).trim();
-              if (payload === '[DONE]') { providerDone = true; break; }
-              try {
-                const chunk = JSON.parse(payload) as {
-                  choices?: Array<{ delta?: { content?: string }; finish_reason?: string }>;
-                };
-                const delta = chunk.choices?.[0]?.delta?.content;
-                if (delta) {
-                  hasContent = true;
-                  emit({ delta });
-                }
-              } catch { /* malformed chunk — skip */ }
+              const { delta } = parseLine(line);
+              if (delta) {
+                hasContent = true;
+                emit({ delta });
+              }
+              if (providerDone) break;
             }
+          }
+          let eofDelta: string | undefined;
+          // A terminal frame can arrive while the provider still holds the connection open.
+          if (providerDone) void reader.cancel().catch(() => {});
+          if (!streamClosed && !providerDone) {
+            buf += decoder.decode();
+            if (buf) eofDelta = parseLine(buf).delta;
           }
           clearTimeout(timeoutId);
 
+          if (streamClosed) {
+            if (hasContent) record(false, 'truncated');
+            await flushLlmEvents(events);
+            return;
+          }
+
+          const termination = classifyOpenAiStreamTermination(providerDone, finishReason);
+          if (eofDelta && (hasContent || termination === 'complete')) {
+            hasContent = true;
+            emit({ delta: eofDelta });
+          }
           if (hasContent) {
-            record(true);
-            emit({ done: true });
+            if (termination === 'complete') {
+              record(true);
+              emit({ done: true });
+            } else {
+              record(false, termination);
+            }
             await closeAndFlush();
             return;
           }
-          record(false, 'empty');
+          record(false, termination === 'complete' ? 'empty' : termination);
         } catch (err) {
           // sentry-coverage-ok: provider failures are expected fallback signals;
           // record() emits the bounded per-attempt telemetry before the chain continues.
           clearTimeout(timeoutId);
           if (hasContent) {
-            // Partial stream — close without done so the client sees it as truncated, not success
-            record(false, 'truncated');
+            const isLength = err instanceof AnthropicIncompleteError
+              || (finishReason !== null && TOKEN_LIMIT_FINISH_REASONS.has(finishReason));
+            record(false, isLength ? 'length' : 'truncated');
             await closeAndFlush();
             return;
           }
@@ -657,6 +794,8 @@ export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<U
             record(false, 'refusal');
           } else if (err instanceof AnthropicIncompleteError) {
             record(false, 'length');
+          } else if (err instanceof AnthropicTruncatedError) {
+            record(false, 'truncated');
           } else {
             record(false, name === 'TimeoutError' || name === 'AbortError' ? 'timeout' : 'fetch_error');
           }
@@ -676,6 +815,11 @@ export function callLlmReasoningStream(opts: LlmStreamOptions): ReadableStream<U
   });
 }
 
+/** A fallback whose model is quarantined or whose origin last probed offline will be skipped. */
+function fallbackStillEligible(creds: { apiUrl: string; model: string }): boolean {
+  return isModelUsable(creds.apiUrl, creds.model) && !isProviderKnownOffline(creds.apiUrl);
+}
+
 export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | null> {
   const {
     messages: rawMessages,
@@ -690,6 +834,9 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
     systemAppend,
     enableReasoning = false,
     retryOnLengthLimit = false,
+    signal: clientSignal,
+    onProviderAccepted,
+    independentFallbackReserveMs = INDEPENDENT_FALLBACK_RESERVE_MS,
   } = opts;
 
   let messages = rawMessages;
@@ -719,6 +866,7 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
 
   try {
     for (let providerIndex = 0; providerIndex < providers.length; providerIndex += 1) {
+      if (clientSignal?.aborted) return null;
       const providerName = providers[providerIndex]!;
       if (skipRemainingOpenRouter && isOpenRouterProvider(providerName)) continue;
 
@@ -752,17 +900,23 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
       // Keep one independent provider reachable inside the caller's wall-clock
       // budget. The fixed free models share OpenRouter's control plane, so a
       // stalled OpenRouter completion must not consume the next origin's reserve.
-      const hasIndependentFallback = isOpenRouterProvider(providerName)
-        && providers.slice(providerIndex + 1).some((laterProvider) => {
-          const laterCreds = getProviderCredentials(laterProvider, {
+      // A fallback whose model is quarantined or whose origin last probed
+      // offline will be skipped, so it earns no reserve.
+      const independentFallback = isOpenRouterProvider(providerName)
+        ? providers.slice(providerIndex + 1)
+          .map((laterProvider) => getProviderCredentials(laterProvider, {
             model: modelOverrides?.[laterProvider as LlmProviderName],
             enableReasoning,
-          });
-          return laterCreds !== null
-            && new URL(laterCreds.apiUrl).origin !== new URL(creds.apiUrl).origin;
-        });
-      const reservedMs = hasIndependentFallback
-        ? Math.min(INDEPENDENT_FALLBACK_RESERVE_MS, Math.max(0, remainingMs - 1))
+          }))
+          .find((laterCreds) => laterCreds !== null
+            && new URL(laterCreds.apiUrl).origin !== new URL(creds.apiUrl).origin
+            && fallbackStillEligible(laterCreds))
+        : undefined;
+      // Probe the fallback's origin now, while this attempt runs, so a cold
+      // probe (up to 2s) is not paid out of the reserve after a timeout.
+      if (independentFallback) void isProviderAvailable(independentFallback.apiUrl);
+      const reservedMs = independentFallback
+        ? Math.min(independentFallbackReserveMs, Math.max(0, remainingMs - 1))
         : 0;
       const availableAttemptMs = remainingMs - reservedMs;
       if (availableAttemptMs <= 0) continue;
@@ -807,8 +961,12 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
             maxTokens,
             effort: enableReasoning ? 'medium' : 'low',
             timeoutMs: attemptTimeoutMs,
+            signal: clientSignal,
+            onAccepted: () => {
+              recordModelSuccess(creds.apiUrl, creds.model);
+              onProviderAccepted?.();
+            },
           });
-          recordModelSuccess(creds.apiUrl, creds.model);
           completion = {
             rawContent: result.content,
             finishReason: result.finishReason,
@@ -832,7 +990,9 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
             // #5246: DeepSeek V4 Flash is bimodal — healthy calls finish near 2s,
             // while stalled calls hang to the old 25s clamp. Cut only this model's
             // dead tail so the existing provider chain can reach its fallback.
-            signal: AbortSignal.timeout(attemptTimeoutMs),
+            signal: clientSignal
+              ? AbortSignal.any([AbortSignal.timeout(attemptTimeoutMs), clientSignal])
+              : AbortSignal.timeout(attemptTimeoutMs),
           });
 
           if (!resp.ok) {
@@ -853,6 +1013,7 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
           // Provider acceptance is the model-health signal. Output validation,
           // token limits, and content policy are separate application concerns.
           recordModelSuccess(creds.apiUrl, creds.model);
+          onProviderAccepted?.();
 
           const data = (await resp.json()) as {
             choices?: Array<{ message?: { content?: string }; finish_reason?: string | null }>;
@@ -927,7 +1088,9 @@ export async function callLlm(opts: LlmCallOptions): Promise<LlmCallResult | nul
         } else {
           record(false, { reason: timedOut ? 'timeout' : 'fetch_error' });
         }
-        if (timedOut && hasIndependentFallback) {
+        // Re-check: the early probe may have found the fallback offline while
+        // this attempt ran, and then the free OpenRouter models must still run.
+        if (timedOut && independentFallback && fallbackStillEligible(independentFallback)) {
           skipRemainingOpenRouter = true;
         }
         if (forcedProvider) return null;

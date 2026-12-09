@@ -6,14 +6,20 @@ import { formatTime, getCSSColor } from '@/utils';
 import { escapeHtml, sanitizeUrl, unsafeRawHtml } from '@/utils/sanitize';
 import { computeNewSinceVisit } from '@/utils/new-since-visit';
 import { assessCorroboration, badgePublisherCount, corroborationFlagHtml, evidenceFromCluster, evidenceFromItem, publisherRoster } from '@/utils/corroboration-flag';
-import { analysisWorker, enrichWithVelocityML, getClusterAssetContext, MAX_DISTANCE_KM, activityTracker, generateSummary, translateText, preloadRelatedAssetTables } from '@/services';
+import { analysisWorker } from '@/services/analysis-worker';
+import { enrichWithVelocityML } from '@/services/velocity';
+import { activityTracker } from '@/services/activity-tracker';
+import { getClusterAssetContext, MAX_DISTANCE_KM, preloadRelatedAssetTables } from '@/services/related-assets';
+import { generateSummary, translateText } from '@/services/summarization';
 import { SITE_VARIANT } from '@/config';
 import { t, getCurrentLanguage, getCurrentLanguageTag } from '@/services/i18n';
 import { track } from '@/services/analytics';
 import { setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
 import {
+  itemAttribution,
   renderCredibilityBadge,
   renderPrimarySourceProvenance,
+  renderViaFeedLabel,
 } from './news/source-provenance';
 import { describePublisherRoster, renderPublisherRosterHtml } from './news/publisher-roster';
 import { PanelScopeFilter, focusedEmptyHtml, scopeTagHtml, type ScopeRow } from './panel-scope-filter';
@@ -21,6 +27,12 @@ import { getPanelScopeBehaviour } from '@/config/panel-scope';
 import { headlineCountries, MAX_ATTRIBUTION_CHARS, withoutOwnSourceSuffix } from '@/services/scope-attribution';
 import type { ResolvedScope } from '@/services/tab-focus';
 import { effectivePubDateMs } from '@/services/feed-date';
+import { getAuthState, subscribeAuthState } from '@/services/auth-state';
+import { onEntitlementChange } from '@/services/entitlements';
+import { hasPremiumAccess } from '@/services/panel-gating';
+import { isFeatureAvailable, subscribeRuntimeConfig } from '@/services/runtime-config';
+import { isDesktopRuntime } from '@/services/desktop-runtime';
+import { subscribeWidgetAccess } from '@/services/widget-store';
 
 
 type SortMode = 'relevance' | 'newest';
@@ -53,6 +65,8 @@ export interface NewsPanelServices {
   clusterNews: (items: NewsItem[]) => Promise<ClusteredEvent[]>;
   generateSummary: typeof generateSummary;
   translateText: typeof translateText;
+  /** Whether the reader may translate headlines. Translation is Pro. */
+  canTranslate: () => boolean;
 }
 
 export class NewsPanel extends Panel {
@@ -64,6 +78,8 @@ export class NewsPanel extends Panel {
   private onRelatedAssetsFocus?: (assets: RelatedAsset[], originLabel: string) => void;
   private onRelatedAssetsClear?: () => void;
   private isFirstRender = true;
+  private translateAllowed = false;
+  private readonly accessUnsubscribers: Array<() => void> = [];
   /** Cluster ids that arrived while the user was away (#4923) — their NEW
    * ribbons persist until seen instead of expiring with the 2-min window. */
   private newSinceAwayIds = new Set<string>();
@@ -118,8 +134,26 @@ export class NewsPanel extends Panel {
       clusterNews: items => analysisWorker.clusterNews(items),
       generateSummary,
       translateText,
+      // Pro, or the desktop app's own local model (free, like translateText).
+      canTranslate: () => hasPremiumAccess(getAuthState())
+        || (isDesktopRuntime() && isFeatureAvailable('aiOllama')),
       ...services,
     };
+    // hasPremiumAccess answers from four signals; re-render the headlines when
+    // the answer changes so the translate control follows the reader's access.
+    this.translateAllowed = this.newsServices.canTranslate();
+    const recheck = () => {
+      const allowed = this.newsServices.canTranslate();
+      if (allowed === this.translateAllowed) return;
+      this.translateAllowed = allowed;
+      this.renderScopedNews();
+    };
+    this.accessUnsubscribers.push(
+      subscribeAuthState(recheck),
+      onEntitlementChange(recheck),
+      subscribeWidgetAccess(recheck),
+      subscribeRuntimeConfig(recheck),
+    );
     this.sortMode = this.loadSortMode();
     this.createDeviationIndicator();
     this.createSortToggle();
@@ -263,7 +297,7 @@ export class NewsPanel extends Panel {
     this.summaryBtn = document.createElement('button');
     this.summaryBtn.className = 'panel-summarize-btn';
     setTrustedHtml(this.summaryBtn, trustedHtml('✨', "legacy direct innerHTML migration"));
-    this.summaryBtn.title = t('components.newsPanel.summarize');
+    this.summaryBtn.title = t('components.newsPanel.summarize', { defaultValue: 'Summarize this panel' });
     this.summaryBtn.addEventListener('click', () => {
       track('news-summarize', { panelId: this.panelId });
       this.handleSummarize();
@@ -337,8 +371,13 @@ export class NewsPanel extends Panel {
     }
   }
 
+  /** The translate control renders for a reader with access whose UI is not English. */
+  private showTranslate(): boolean {
+    return getCurrentLanguage() !== 'en' && this.translateAllowed;
+  }
+
   private async handleTranslate(element: HTMLElement, text: string): Promise<void> {
-    if (element.hasAttribute('disabled')) return;
+    if (element.hasAttribute('disabled') || !this.newsServices.canTranslate()) return;
     // Target language for the translation, so the full tag — same reason as
     // handleSummarize above. The `en` short-circuit is unaffected: no tag that
     // resolves to a Chinese catalogue equals 'en'.
@@ -647,13 +686,15 @@ export class NewsPanel extends Panel {
 
     const html = sorted
       .map((item) => {
-        const provenance = renderPrimarySourceProvenance(item.source);
+        const attribution = itemAttribution(item);
+        const provenance = renderPrimarySourceProvenance(attribution.provenanceName);
         const titleLink = sanitizeUrl(item.link);
         return `
       <div class="item ${item.isAlert ? 'alert' : ''}" data-news-id="${escapeHtml(item.link)}" data-news-title="${escapeHtml(item.title)}" data-news-source="${escapeHtml(item.source)}" ${item.monitorColor ? `style="border-inline-start-color: ${escapeHtml(item.monitorColor)}"` : ''}>
         <div class="item-source">
-          ${escapeHtml(item.source)}
-          ${renderCredibilityBadge(item.source, item)}
+          ${escapeHtml(attribution.publisher)}
+          ${renderViaFeedLabel(attribution.viaFeed)}
+          ${renderCredibilityBadge(attribution.provenanceName, item)}
           ${provenance.riskBadge}
           ${provenance.facts}
           ${corroborationFlagHtml(assessCorroboration(evidenceFromItem(item)))}
@@ -668,14 +709,17 @@ export class NewsPanel extends Panel {
         ${item.snippet ? `<div class="item-snippet">${escapeHtml(item.snippet.length > 200 ? item.snippet.slice(0, 200).replace(/\s+\S*$/, '') + '…' : item.snippet)}</div>` : ''}
         <div class="item-time">
           ${formatTime(item.pubDate)}
-          ${getCurrentLanguage() !== 'en' ? `<button class="item-translate-btn" title="Translate" data-text="${escapeHtml(item.title)}">文</button>` : ''}
+          ${this.showTranslate() ? `<button class="item-translate-btn" title="Translate" data-text="${escapeHtml(item.title)}">文</button>` : ''}
         </div>
       </div>
     `;
       })
       .join('');
 
-    this.setSafeContent(unsafeRawHtml(html, 'legacy Panel.setContent() migration'), () => this.revealSearchItem());
+    this.setSafeContent(unsafeRawHtml(html, 'legacy Panel.setContent() migration'), () => {
+      this.revealSearchItem();
+      this.reportDataPainted(() => this.firstVisibleNewsItem());
+    });
   }
 
   private renderClusters(clusters: ClusteredEvent[]): void {
@@ -761,12 +805,16 @@ export class NewsPanel extends Panel {
       if (this.isLocked) return;
       this.windowedList.setItems(prepared);
       this.revealSearchItem();
+      this.reportDataPainted(() => this.firstVisibleNewsItem());
     } else {
       // Direct render for small lists
       const html = prepared
         .map(p => this.renderClusterHtmlSafely(p.cluster, p.isNew, p.shouldHighlight, p.showNewTag))
         .join('');
-      this.setSafeContent(unsafeRawHtml(html, 'legacy Panel.setContent() migration'), () => this.revealSearchItem());
+      this.setSafeContent(unsafeRawHtml(html, 'legacy Panel.setContent() migration'), () => {
+        this.revealSearchItem();
+        this.reportDataPainted(() => this.firstVisibleNewsItem());
+      });
     }
     this.refreshRelatedAssetsAfterLazyTables(sorted);
   }
@@ -785,6 +833,30 @@ export class NewsPanel extends Panel {
       .catch(() => {
         this.relatedAssetTableRefreshPending = false;
       });
+  }
+
+  /**
+   * The first headline that rendered and is on screen: a panel that kept its
+   * scroll position can have its first rows above the viewport. Render-error
+   * cards are not data.
+   */
+  private firstVisibleNewsItem(): Element | null {
+    const region = this.content.getBoundingClientRect();
+    const viewportHeight = window.innerHeight || document.documentElement.clientHeight;
+    const viewportWidth = window.innerWidth || document.documentElement.clientWidth;
+    for (const row of this.content.querySelectorAll('.item:not(.item-render-error)')) {
+      const rect = row.getBoundingClientRect();
+      // Rows run top to bottom: once one starts below the panel's scroll
+      // region, none after it is visible.
+      if (rect.top >= region.bottom) return null;
+      // Visible means the row, the panel's scroll region and the viewport overlap.
+      const top = Math.max(rect.top, region.top, 0);
+      const bottom = Math.min(rect.bottom, region.bottom, viewportHeight);
+      const left = Math.max(rect.left, region.left, 0);
+      const right = Math.min(rect.right, region.right, viewportWidth);
+      if (top < bottom && left < right) return row;
+    }
+    return null;
   }
 
   private renderClusterHtmlSafely(
@@ -824,7 +896,7 @@ export class NewsPanel extends Panel {
     const corroboration = assessCorroboration(evidence);
     const publisherCount = badgePublisherCount(corroboration, cluster.uniquePublisherCount ?? 0);
     const sourceBadge = publisherCount > 1
-      ? `<span class="source-count">${t('components.newsPanel.sources', { count: String(publisherCount) })}</span>`
+      ? `<span class="source-count">${t('components.newsPanel.sources', { count: String(publisherCount), defaultValue: '{{count}} sources' })}</span>`
       : '';
 
     const velocity = cluster.velocity;
@@ -842,12 +914,17 @@ export class NewsPanel extends Panel {
       ? `<span class="lang-badge">${cluster.lang.toUpperCase()}</span>`
       : '';
 
+    const primaryItem = cluster.allItems.find(item =>
+      item.source === cluster.primarySource && item.link === cluster.primaryLink && item.title === cluster.primaryTitle)
+      ?? cluster.allItems.find(item => item.source === cluster.primarySource)
+      ?? cluster.allItems[0];
+    const attribution = itemAttribution(primaryItem ?? { source: cluster.primarySource });
     // Unknown provenance is always visible; "Wire" is reserved for reviewed wire types.
     const {
       riskBadge: primaryPropBadge,
       tierBadge,
       facts: primaryProvenanceFacts,
-    } = renderPrimarySourceProvenance(cluster.primarySource);
+    } = renderPrimarySourceProvenance(attribution.provenanceName);
 
     const rosterView = describePublisherRoster(corroboration, publisherRoster(evidence));
 
@@ -860,7 +937,7 @@ export class NewsPanel extends Panel {
       ? `
         <div class="related-assets" data-cluster-id="${escapeHtml(cluster.id)}">
           <div class="related-assets-header">
-            ${t('components.newsPanel.relatedAssetsNear', { location: escapeHtml(assetContext.origin.label) })}
+            ${t('components.newsPanel.relatedAssetsNear', { location: escapeHtml(assetContext.origin.label), defaultValue: 'Related assets near {{location}}' })}
             <span class="related-assets-range">(${MAX_DISTANCE_KM}km)</span>
           </div>
           <div class="related-assets-list">
@@ -912,8 +989,9 @@ export class NewsPanel extends Panel {
       <div class="${itemClasses}" ${cluster.monitorColor ? `style="border-inline-start-color: ${escapeHtml(cluster.monitorColor)}"` : ''} data-cluster-id="${escapeHtml(cluster.id)}" data-news-id="${escapeHtml(cluster.primaryLink)}">
         <div class="item-source">
           ${tierBadge}
-          ${escapeHtml(cluster.primarySource)}
-          ${renderCredibilityBadge(cluster.primarySource, cluster.allItems.find(item => item.source === cluster.primarySource) ?? cluster.allItems[0])}
+          ${escapeHtml(attribution.publisher)}
+          ${renderViaFeedLabel(attribution.viaFeed)}
+          ${renderCredibilityBadge(attribution.provenanceName, primaryItem)}
           ${primaryPropBadge}
           ${primaryProvenanceFacts}
           ${langBadge}
@@ -931,7 +1009,7 @@ export class NewsPanel extends Panel {
         <div class="cluster-meta">
           <div class="cluster-roster">${rosterView ? renderPublisherRosterHtml(rosterView) : ''}</div>
           <span class="item-time">${formatTime(cluster.lastUpdated)}</span>
-          ${getCurrentLanguage() !== 'en' ? `<button class="item-translate-btn" title="Translate" data-text="${escapeHtml(cluster.primaryTitle)}">文</button>` : ''}
+          ${this.showTranslate() ? `<button class="item-translate-btn" title="Translate" data-text="${escapeHtml(cluster.primaryTitle)}">文</button>` : ''}
         </div>
         ${relatedAssetsHtml}
       </div>
@@ -988,14 +1066,15 @@ export class NewsPanel extends Panel {
   }
 
   private getLocalizedAssetLabel(type: RelatedAsset['type']): string {
-    const keyMap: Record<RelatedAsset['type'], string> = {
-      pipeline: 'modals.countryBrief.infra.pipeline',
-      cable: 'modals.countryBrief.infra.cable',
-      datacenter: 'modals.countryBrief.infra.datacenter',
-      base: 'modals.countryBrief.infra.base',
-      nuclear: 'modals.countryBrief.infra.nuclear',
+    const fallbackMap: Record<RelatedAsset['type'], { key: string; defaultValue: string }> = {
+      pipeline: { key: 'modals.countryBrief.infra.pipeline', defaultValue: 'Pipelines' },
+      cable: { key: 'modals.countryBrief.infra.cable', defaultValue: 'Undersea Cables' },
+      datacenter: { key: 'modals.countryBrief.infra.datacenter', defaultValue: 'Data Centers' },
+      base: { key: 'modals.countryBrief.infra.base', defaultValue: 'Military Bases' },
+      nuclear: { key: 'modals.countryBrief.infra.nuclear', defaultValue: 'Nuclear Facilities' },
     };
-    return t(keyMap[type]);
+    const entry = fallbackMap[type];
+    return t(entry.key, { defaultValue: entry.defaultValue });
   }
 
   /**
@@ -1092,6 +1171,7 @@ export class NewsPanel extends Panel {
 
     // Unregister from activity tracker
     activityTracker.unregister(this.panelId);
+    for (const unsubscribe of this.accessUnsubscribers.splice(0)) unsubscribe();
 
     // Call parent destroy
     super.destroy();

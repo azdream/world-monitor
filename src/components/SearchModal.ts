@@ -6,6 +6,7 @@ import { trackSearchUsed } from '@/services/analytics';
 import { getAllCommands, type Command } from '@/config/commands';
 import { isMobileDevice } from '@/utils';
 import { setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
+import { renderCrosshairIconSvg, renderExpandIconSvg } from '@/utils/ui-icons';
 import { createFocusTrap, type FocusTrap } from '@/utils/focus-trap';
 import {
   ALL_CHANNEL_TIP_KEYS,
@@ -24,6 +25,7 @@ import {
 import {
   querySearchIndex,
   searchSourceItemsEqual,
+  suggestZeroResultCommands,
   type SearchIndexQueryResult,
 } from '@/components/search-engine';
 import { decorateSearchResultOptions } from '@/components/search-result-options';
@@ -112,10 +114,15 @@ const SEARCH_DEBOUNCE_MS = 180;
 const SCOPE_ICONS: Record<SearchScope, string> = {
   all: '\u2318',
   signals: '\u25C9',
-  map: '\u2316',
+  map: renderCrosshairIconSvg('1em'),
   panels: '\u25A6',
   actions: '\u26A1',
 };
+
+function renderCommandIcon(command: Command): string {
+  if (command.id === 'view:fullscreen') return renderExpandIconSvg('1em');
+  return escapeHtml(command.icon);
+}
 
 const SCOPE_LABELS: Record<SearchScope, string> = {
   all: 'All intel',
@@ -124,6 +131,19 @@ const SCOPE_LABELS: Record<SearchScope, string> = {
   panels: 'Panels',
   actions: 'Actions',
 };
+
+// `query` stays English in every language: command keywords are English.
+const STARTER_QUICK_JUMPS: readonly { labelKey: string; defaultLabel: string; query: string }[] = [
+  { labelKey: 'modals.search.countryBrief', defaultLabel: 'Country Brief', query: 'brief' },
+  { labelKey: 'panels.markets', defaultLabel: 'Markets', query: 'markets' },
+  { labelKey: 'header.sourceRegionMiddleEast', defaultLabel: 'Middle East', query: 'middle east' },
+  { labelKey: 'modals.search.oilEnergy', defaultLabel: 'Oil & Energy', query: 'oil' },
+  { labelKey: 'panels.liveNews', defaultLabel: 'Live News', query: 'live news' },
+];
+
+function starterLabel(chip: (typeof STARTER_QUICK_JUMPS)[number]): string {
+  return t(chip.labelKey, { defaultValue: chip.defaultLabel });
+}
 
 export class SearchModal {
   private container: HTMLElement;
@@ -153,6 +173,7 @@ export class SearchModal {
   private results: SearchResult[] = [];
   private commandResults: SearchCommandMatch[] = [];
   private selectedIndex = 0;
+  private emptySuggestionIndex = -1;
   private recentSearches: string[] = [];
   private onSelect?: (result: SearchResult) => void;
   private onCommand?: (command: Command) => void;
@@ -694,11 +715,12 @@ export class SearchModal {
     return `<div class="search-scope-rail" role="toolbar" aria-label="Filter intelligence search">${buttons}</div>`;
   }
 
-  private setActiveScope(scope: SearchScope): void {
+  private setActiveScope(scope: SearchScope, options?: { skipSearch?: boolean }): void {
     if (this.activeScope === scope) return;
     this.activeScope = scope;
     this.showingAllCommands = false;
     this.selectedIndex = 0;
+    this.emptySuggestionIndex = -1;
     this.quickLaunchExamples = [];
     this.debouncedSearch.cancel();
     // Invalidate deferred mobile initial population so it cannot repaint the
@@ -711,6 +733,7 @@ export class SearchModal {
       button.setAttribute('aria-pressed', String(active));
     });
 
+    if (options?.skipSearch) return;
     if (this.input?.value.trim()) this.handleSearch();
     else this.showRecentOrEmpty();
     if (this.isMobile) this.renderChips(this.input?.value.trim());
@@ -755,6 +778,7 @@ export class SearchModal {
       this.currentFlightCallsign = null;
       this.flightSearchFired = false;
       this.selectedIndex = 0;
+      this.emptySuggestionIndex = -1;
       this.showRecentOrEmpty();
       if (this.isMobile) this.renderChips();
       return;
@@ -770,6 +794,7 @@ export class SearchModal {
 
     trackSearchUsed(query.length, this.results.length + this.commandResults.length);
     this.selectedIndex = 0;
+    this.emptySuggestionIndex = -1;
     this.quickLaunchExamples = [];
     this.renderResults();
     if (this.isMobile) this.renderChips(query);
@@ -847,7 +872,7 @@ export class SearchModal {
     // Channel scopes keep a narrower, task-focused set.
     const hasFlight = this.sources.some((source) => source.type === 'flight');
     const tipMeta: Record<string, { icon: string }> = {
-      'commands.tips.map': { icon: '\u2316' },
+      'commands.tips.map': { icon: renderCrosshairIconSvg('1em') },
       'commands.tips.panel': { icon: '\u25A6' },
       'commands.tips.brief': { icon: '\u25C9' },
       'commands.tips.layers': { icon: '\u26A1' },
@@ -889,10 +914,18 @@ export class SearchModal {
     const tips = this.getVisibleCommandCount() > 0 ? allTips[this.activeScope].slice(0, tipLimit) : [];
     this.quickLaunchExamples = tips.map((tip) => t(tip.exampleKey));
 
+    const showStarterChips = this.activeScope === 'all' && this.getVisibleCommandCount() > 0;
+    const starterChipsHtml = showStarterChips
+      ? `<div class="search-starter-chips" aria-label="${escapeHtml(t('modals.search.popularSearches', { defaultValue: 'Popular searches' }))}">${STARTER_QUICK_JUMPS.map((chip) => (
+          `<button type="button" class="search-starter-chip" data-starter-query="${escapeHtml(chip.query)}">${escapeHtml(starterLabel(chip))}</button>`
+        )).join('')}</div>`
+      : '';
+
     let html = `
       <div class="search-section-header search-launch-header">
         <span>${this.getVisibleCommandCount() > 0 ? t('modals.search.empty') : escapeHtml(this.placeholder)}</span>
       </div>
+      ${starterChipsHtml}
       <div class="search-launch-grid">`;
     tips.forEach((tip, i) => {
       const example = t(tip.exampleKey);
@@ -909,6 +942,13 @@ export class SearchModal {
     html += '</div>';
 
     setTrustedHtml(this.resultsList, trustedHtml(html, "legacy direct innerHTML migration"));
+
+    this.resultsList.querySelectorAll<HTMLButtonElement>('.search-starter-chip').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const query = btn.dataset.starterQuery || '';
+        if (query) this.applyProgrammaticQuery(query);
+      });
+    });
 
     this.resultsList.querySelectorAll('.tip-item').forEach((el) => {
       el.addEventListener('click', () => {
@@ -1003,7 +1043,7 @@ export class SearchModal {
         const ariaLabel = addable ? ` aria-label="${escapeHtml(`${addLabel}: ${resolveCommandLabel(cmd)}`)}"` : '';
         html += `
           <div class="search-result-item command-item ${addable ? 'command-addable' : ''}" data-command="${escapeHtml(cmd.id)}"${ariaLabel}>
-            <span class="search-result-icon">${escapeHtml(cmd.icon)}</span>
+            <span class="search-result-icon">${renderCommandIcon(cmd)}</span>
             <div class="search-result-content">
               <div class="search-result-title">${escapeHtml(resolveCommandLabel(cmd))}</div>
             </div>
@@ -1066,12 +1106,7 @@ export class SearchModal {
         `, "legacy direct innerHTML migration"));
         return;
       }
-      setTrustedHtml(this.resultsList, trustedHtml(`
-        <div class="search-empty">
-          <div class="search-empty-icon">\u2205</div>
-          <div>${t('modals.search.noResults')}</div>
-        </div>
-      `, "legacy direct innerHTML migration"));
+      this.renderZeroResultsFallback();
       this.announceResultCount(0);
       return;
     }
@@ -1118,7 +1153,7 @@ export class SearchModal {
         const ariaLabel = addable ? ` aria-label="${escapeHtml(`${addLabel}: ${resolveCommandLabel(command)}`)}"` : '';
         html += `
           <div class="search-result-item command-item ${addable ? 'command-addable' : ''} ${globalIndex === this.selectedIndex ? 'selected' : ''}" data-index="${globalIndex}" data-command="${escapeHtml(command.id)}"${ariaLabel}>
-            <span class="search-result-icon">${escapeHtml(command.icon)}</span>
+            <span class="search-result-icon">${renderCommandIcon(command)}</span>
             <div class="search-result-content">
               <div class="search-result-title">${escapeHtml(resolveCommandLabel(command))}</div>
             </div>
@@ -1173,6 +1208,78 @@ export class SearchModal {
    * command list) leave the last announcement standing, which is correct —
    * those views are not search outcomes.
    */
+  private renderZeroResultsFallback(): void {
+    if (!this.resultsList) return;
+    this.emptySuggestionIndex = -1;
+    const rawInput = this.input?.value || '';
+    const fuzzyMatches = suggestZeroResultCommands({
+      rawInput,
+      scope: this.activeScope,
+      commands: getAllCommands(),
+      isPanelCommandVisible: (panelId) => this.isPanelCommandVisible(panelId),
+      isLayerCommandExecutable: (layerKey) => this.layerExecutableFn(layerKey),
+      isCommandVisible: (command) => this.commandVisibleFn(command),
+      resolveCommandLabel,
+      resolveCommandCategoryLabel: resolveCategoryLabel,
+    }, 5);
+
+    const hasCommands = this.getVisibleCommandCount() > 0;
+    const scopeResetBtn = this.activeScope !== 'all'
+      ? `<button type="button" class="search-empty-suggestion search-empty-suggestion--scope" data-reset-scope="true">${escapeHtml(t('modals.search.searchAllIntel', { defaultValue: 'Search all intel' }))}</button>`
+      : '';
+
+    let suggestionButtonsHtml = '';
+    if (fuzzyMatches.length > 0) {
+      suggestionButtonsHtml = fuzzyMatches.map(({ command, title }) => (
+        `<button type="button" class="search-empty-suggestion" data-suggest-command="${escapeHtml(command.id)}">${escapeHtml(title)}</button>`
+      )).join('');
+    } else if (hasCommands) {
+      suggestionButtonsHtml = STARTER_QUICK_JUMPS.map((chip) => (
+        `<button type="button" class="search-empty-suggestion" data-suggest-query="${escapeHtml(chip.query)}">${escapeHtml(starterLabel(chip))}</button>`
+      )).join('');
+    }
+
+    const suggestionsSection = (suggestionButtonsHtml || scopeResetBtn)
+      ? `<div class="search-empty-suggestions">
+          <div class="search-empty-suggestions-label">${escapeHtml(t('modals.search.trySearching', { defaultValue: 'Try searching' }))}</div>
+          <div class="search-empty-suggestions-list">${scopeResetBtn}${suggestionButtonsHtml}</div>
+        </div>`
+      : '';
+
+    setTrustedHtml(this.resultsList, trustedHtml(`
+      <div class="search-empty">
+        <div class="search-empty-icon">\u2205</div>
+        <div>${t('modals.search.noResults')}</div>
+        ${suggestionsSection}
+      </div>
+    `, "legacy direct innerHTML migration"));
+
+    this.resultsList.querySelector<HTMLButtonElement>('[data-reset-scope]')?.addEventListener('click', () => {
+      this.setActiveScope('all');
+    });
+
+    this.resultsList.querySelectorAll<HTMLButtonElement>('[data-suggest-command]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.suggestCommand;
+        const command = getAllCommands().find((c) => c.id === id);
+        if (command) {
+          this.saveRecentSearch(this.input?.value.trim() || '');
+          this.close();
+          this.onCommand?.(command);
+        }
+      });
+    });
+
+    this.resultsList.querySelectorAll<HTMLButtonElement>('[data-suggest-query]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const query = btn.dataset.suggestQuery || '';
+        if (!query) return;
+        if (this.activeScope !== 'all') this.setActiveScope('all', { skipSearch: true });
+        this.applyProgrammaticQuery(query);
+      });
+    });
+  }
+
   private announceResultCount(count: number): void {
     if (!this.resultsStatus) return;
     const query = this.lastSearchedQuery ?? '';
@@ -1262,6 +1369,9 @@ export class SearchModal {
 
   private handleKeydown(e: KeyboardEvent): void {
     this.onHumanInteraction?.();
+    if (e.isComposing && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter')) {
+      return;
+    }
     // The keystroke search is debounced (180ms). Flush it before Arrow/Enter so
     // selection runs against results for the CURRENT query, not stale ones from
     // before the debounce fired (#4537 follow-up — review #4556).
@@ -1299,6 +1409,27 @@ export class SearchModal {
   }
 
   private moveSelection(delta: number): void {
+    if (this.totalResultCount === 0 && this.input?.value.trim()) {
+      const suggestions = this.resultsList?.querySelectorAll<HTMLButtonElement>('.search-empty-suggestion');
+      if (!suggestions?.length) return;
+      const count = suggestions.length;
+      this.emptySuggestionIndex = this.emptySuggestionIndex < 0
+        ? (delta > 0 ? 0 : count - 1)
+        : (this.emptySuggestionIndex + delta + count) % count;
+      suggestions.forEach((btn, i) => {
+        btn.setAttribute('role', 'option');
+        btn.classList.toggle('selected', i === this.emptySuggestionIndex);
+        btn.setAttribute('aria-selected', String(i === this.emptySuggestionIndex));
+      });
+      const active = suggestions[this.emptySuggestionIndex];
+      if (active) {
+        if (!active.id) active.id = `search-empty-suggestion-${this.emptySuggestionIndex}`;
+        this.input?.setAttribute('aria-activedescendant', active.id);
+      }
+      active?.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+
     const idleItemCount = this.activeScope === 'all' && this.recentSearches.length > 0
       ? this.recentSearches.length
       : this.quickLaunchExamples.length;
@@ -1338,6 +1469,11 @@ export class SearchModal {
   private selectResult(index: number): void {
     if (this.totalResultCount === 0) {
       const inputEmpty = !(this.input?.value.trim());
+      if (!inputEmpty && this.emptySuggestionIndex >= 0) {
+        const suggestions = this.resultsList?.querySelectorAll<HTMLButtonElement>('.search-empty-suggestion');
+        suggestions?.[this.emptySuggestionIndex]?.click();
+        return;
+      }
       const term = resolveIdleSelectionTerm(
         this.activeScope,
         this.recentSearches,

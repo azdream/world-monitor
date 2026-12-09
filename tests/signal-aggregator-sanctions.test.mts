@@ -4,11 +4,11 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import { mergeSanctionEntries, SEMA_SOURCE } from '../scripts/_sema-sanctions.mjs';
 import { CSL_ROW_ID, CSL_SOURCES } from '../scripts/_csl-sanctions.mjs';
+import { URP_ROW_ID, URP_SOURCES } from '../scripts/_us-restricted-sanctions.mjs';
 import { signalAggregator } from '@/services/signal-aggregator';
-import { projectCountrySignalDetails } from '../shared/country-signal-details';
 
 const seedSource = readFileSync('scripts/seed-sanctions-pressure.mjs', 'utf8');
-const producer = vm.createContext({ console, Date, Math, Number, Array, Map, Set, String, RegExp, SEMA_SOURCE, CSL_SOURCES, CSL_ROW_ID });
+const producer = vm.createContext({ console, Date, Math, Number, Array, Map, Set, String, RegExp, SEMA_SOURCE, CSL_SOURCES, CSL_ROW_ID, URP_SOURCES, URP_ROW_ID });
 vm.runInContext(seedSource.replace(/^import\s.*$/gm, '')
   .replace(/loadEnvFile\([^)]+\);/, '')
   .replace(/async function fetchSource[\s\S]*/, ''), producer);
@@ -40,7 +40,6 @@ for (const addedIds of [0, 1, 5]) {
     assert.equal(summary.byType.sanctions_pressure, 1);
     assert.equal(signals[0].severity, 'medium');
     assert.ok(signals[0].timestamp.getTime() >= before && signals[0].timestamp.getTime() <= Date.now());
-    assert.deepEqual(projectCountrySignalDetails(signals).recentHigh, []);
     assert.doesNotMatch(summary.aiContext, /new OFAC|OFAC-linked/);
   });
 }

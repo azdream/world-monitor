@@ -38,7 +38,9 @@ before(async () => {
         contents: args.path === './clerk'
           ? `export class SiteDataBlockedError extends Error { name = 'SiteDataBlockedError'; }
              export const SITE_DATA_BLOCKED_MESSAGE = 'site data blocked';
-             export const ensureClerk = () => globalThis.__checkoutFixture.clerk();`
+             export const ensureClerk = () => globalThis.__checkoutFixture.clerk();
+             export const setAuthReturnUrls = (urls) => { globalThis.__checkoutFixture.authReturnUrls.push(urls); };
+             export const registerSignUpEscapeFunnel = () => {};`
           : 'export const captureException = () => {}; export const captureMessage = () => {};',
       }));
     } }],
@@ -74,8 +76,9 @@ async function fixture(options: {
       : null,
   };
   const navigations: string[] = [];
-  const signIns: Array<{ afterSignInUrl?: string }> = [];
-  const signUps: Array<{ afterSignInUrl?: string }> = [];
+  const signIns: Array<{ forceRedirectUrl?: string; signUpForceRedirectUrl?: string }> = [];
+  const authReturnUrls: unknown[] = [];
+  const signUps: Array<{ forceRedirectUrl?: string; signInForceRedirectUrl?: string }> = [];
   const bodies: Array<Record<string, unknown>> = [];
   let signOuts = 0;
   const replacedUrls: string[] = [];
@@ -104,11 +107,11 @@ async function fixture(options: {
       bodies.push(JSON.parse(String(init.body)));
       return options.responses?.shift() ?? Response.json({ checkout_url: 'https://checkout.dodopayments.com/test' });
     },
-    __checkoutFixture: { clerk: async () => ({
+    __checkoutFixture: { authReturnUrls, clerk: async () => ({
       get user() { return state.user; },
       session: { getToken: async () => { options.onGetToken?.(state); return 'synthetic-token'; } },
-      openSignIn: (intent: { afterSignInUrl?: string }) => { signIns.push(intent); },
-      openSignUp: (intent: { afterSignInUrl?: string }) => { signUps.push(intent); },
+      openSignIn: (intent: { forceRedirectUrl?: string; signUpForceRedirectUrl?: string }) => { signIns.push(intent); },
+      openSignUp: (intent: { forceRedirectUrl?: string; signInForceRedirectUrl?: string }) => { signUps.push(intent); },
       // Clerk navigates to its after-sign-out URL unless given a callback.
       signOut: async (callback?: () => void) => {
         signOuts++;
@@ -123,16 +126,19 @@ async function fixture(options: {
     Object.defineProperty(globalThis, key, { configurable: true, writable: true, value });
   }
   const checkout = await import(`${moduleUrl}#${Math.random()}`);
-  return { checkout, navigations, signIns, signUps, bodies, signOuts: () => signOuts, state, replacedUrls, analyticsEvents };
+  return { checkout, navigations, signIns, signUps, bodies, signOuts: () => signOuts, state, replacedUrls, analyticsEvents, authReturnUrls };
 }
 
 const dialog = () => document.querySelector('[role="dialog"]');
 const button = (label: RegExp) => [...document.querySelectorAll('[role="dialog"] button')]
   .find((el) => label.test(el.textContent ?? '')) as HTMLButtonElement | undefined;
 
-// crypto.subtle.digest settles on a macrotask, and setTimeout is mocked here.
+// crypto.subtle.digest settles on the libuv thread pool, and setTimeout is
+// mocked here, so poll with setImmediate under a wall-clock deadline: a busy
+// CI runner can take more event-loop turns than any fixed count allows.
 async function waitFor(condition: () => boolean, label: string): Promise<void> {
-  for (let i = 0; i < 2_000 && !condition(); i++) await new Promise((resolve) => setImmediate(resolve));
+  const deadline = performance.now() + 5_000;
+  while (!condition() && performance.now() < deadline) await new Promise((resolve) => setImmediate(resolve));
   assert.ok(condition(), label);
 }
 
@@ -163,10 +169,14 @@ it('switches to the desktop account and resumes the same checkout after sign-in'
   assert.deepEqual(f.navigations, [], 'sign-out must not navigate away from /pro before sign-in opens');
   assert.equal(f.signIns.length, 1);
   assert.deepEqual(f.signUps, [], 'switching to an existing desktop account is a sign-in, not a sign-up');
-  const resume = new URL(f.signIns[0]!.afterSignInUrl!);
+  const { forceRedirectUrl, signUpForceRedirectUrl } = f.signIns[0]!;
+  const resume = new URL(forceRedirectUrl!);
   assert.equal(resume.searchParams.get('wm_checkout_product'), 'synthetic-product');
   assert.equal(resume.searchParams.get('wm_checkout_handoff'), 'desktop');
   assert.equal(resume.searchParams.get('wm_checkout_account'), digest(DESKTOP_USER));
+  assert.equal(signUpForceRedirectUrl, forceRedirectUrl, 'a sign-up from that form resumes the same desktop checkout');
+  // A sign-up escape from that sign-in still resumes this checkout.
+  assert.deepEqual(f.authReturnUrls, [{ afterSignInUrl: forceRedirectUrl, afterSignUpUrl: signUpForceRedirectUrl }]);
   assert.deepEqual(f.bodies, []);
 });
 
@@ -207,7 +217,7 @@ it('carries the desktop account through the auth detour of a signed-out browser'
   await waitFor(() => dialog()?.id === 'wm-pro-auth-form-dialog', 'the sign-up or sign-in chooser opens');
   button(/sign in/i)?.click();
   assert.equal(await attempt, false);
-  const resume = new URL(f.signIns[0]!.afterSignInUrl!);
+  const resume = new URL(f.signIns[0]!.forceRedirectUrl!);
   assert.equal(resume.searchParams.get('wm_checkout_account'), digest(DESKTOP_USER));
 });
 

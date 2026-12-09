@@ -35,24 +35,16 @@ const assertUnique = points => {
   const keys = points.map(p => `${p.metric}|${p.area}|${p.period}`);
   assert.equal(new Set(keys).size, keys.length, 'duplicate metric|area|period');
 };
-// ExcelJS reads date cells as Date objects; the fixtures store them as { date }.
+// SheetJS reads date cells as Date objects; the fixtures store them as { date }.
 const sheetRows = name => json(name).rows.map(row => row.map(v => (v && typeof v === 'object' && v.date ? new Date(v.date) : v)));
 // Each sheet is [name, rows]; the first argument's sheet comes first in the file.
-// Excel writes xl/workbook.xml before the sheet parts and the ExcelJS stream
-// reader depends on that order; the ExcelJS writer puts the sheets first, so
-// the archive is rewritten in Excel's order.
 async function workbook(...sheets) {
-  const { default: ExcelJS } = await import('exceljs');
-  const { unzipSync, zipSync } = await import('fflate');
-  const book = new ExcelJS.Workbook();
+  const XLSX = await import('@e965/xlsx');
+  const book = XLSX.utils.book_new();
   for (const [name, rows] of sheets) {
-    const sheet = book.addWorksheet(name);
-    rows.forEach(row => sheet.addRow(row));
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows, { UTC: true }), name);
   }
-  const entries = unzipSync(new Uint8Array(await book.xlsx.writeBuffer()));
-  const first = name => (/^\[Content_Types\]\.xml$|^_rels\/|^xl\/_rels\/|^xl\/workbook\.xml$|sharedStrings|styles/.test(name) ? 0 : 1);
-  const ordered = Object.fromEntries(Object.keys(entries).sort((a, b) => first(a) - first(b)).map(name => [name, entries[name]]));
-  return Buffer.from(zipSync(ordered));
+  return Buffer.from(XLSX.write(book, { type: 'buffer', bookType: 'xlsx', UTC: true }));
 }
 const captured = name => [json(name).sheet, sheetRows(name)];
 // Serves fixture responses by URL and records each request.
@@ -148,6 +140,27 @@ describe('Zambia ERB pump price build-up', () => {
     assert.throws(() => parseErbBuildUp(items.filter(i => i.text !== 'Uniform Pump Price'), '2026-11-01'), /Missing ERB build-up rows/);
     assert.throws(() => parseErbBuildUp(items.map(i => (i.text === 'ZMW/ M' ? { ...i, text: 'ZMW/ L' } : i)), '2026-11-01'), /Changed ERB build-up unit/);
     assert.throws(() => discoverErbBuildUps([{ ...posts[0], content: { rendered: posts[0].content.rendered.replace(/www\.erb\.org\.zm/g, 'evil.example') } }]), /Unapproved/);
+  });
+
+  it('reads a release whose build-up heading carries no month', () => {
+    // December 2026 dropped the month from "PUMP PRICE BUILD UP"; the month
+    // survives only in "DECEMBER 2026 PRICE ADJUSTMENT".
+    const items = json('erb-items-2026-12.json');
+    assert.ok(!items.some(i => /^\w+ 20\d{2} PUMP PRICE BUILD UP$/i.test(i.text.trim())));
+    const points = parseErbBuildUp(items, '2026-12-01');
+    assertUnique(points);
+    assert.equal(points.length, 6);
+    assert.equal(value(points, 'fuel.retail_price', '2026-12-01', 'Petrol'), 34.63029);
+    assert.equal(value(points, 'fuel.retail_price', '2026-12-01', 'Diesel'), 38.17996);
+    assert.equal(value(points, 'fuel.retail_price', '2026-12-01', 'Kerosene'), 33.94474);
+    assert.equal(value(points, 'fuel.wholesale_price', '2026-12-01', 'Petrol'), 21.53567);
+    assert.throws(() => parseErbBuildUp(items, '2026-11-01'), /does not match its release/);
+    // A dated heading that disagrees with another dated heading is rejected,
+    // not resolved by whichever the parser happens to read first.
+    const conflicting = [...items, { ...items[0], text: 'NOVEMBER 2026 PUMP PRICE BUILD UP' }];
+    assert.throws(() => parseErbBuildUp(conflicting, '2026-12-01'), /does not match its release/);
+    const undated = items.filter(i => !/PRICE ADJUSTMENT$/.test(i.text.trim()));
+    assert.throws(() => parseErbBuildUp(undated, '2026-12-01'), /does not match its release/);
   });
 
   it('serves October until November starts in Lusaka', async () => {
@@ -279,6 +292,20 @@ describe('Burkina Faso SONABHY tariffs', () => {
 });
 
 describe('Zimbabwe ZERA energy prices', () => {
+  // Since 2026-11-16 the homepage is minified: single-token class attributes lose their quotes.
+  it('reads the widget when class attributes are unquoted', () => {
+    const quoted = fixture('zera-home.html');
+    const minified = quoted.replace(/class="([^"\s]+)"/g, 'class=$1');
+    assert.match(minified, /class=bdt-price-table-heading>/);
+    assert.deepEqual(parseZeraPrices(minified), parseZeraPrices(quoted));
+    const tokenClass = /class=("?)(bdt-price-table-(?:heading|integer-part|period)[^"<>]*)\1(?=[\s>])/g;
+    for (const html of [quoted, minified]) {
+      const withAttribute = html.replace(tokenClass, 'class=$1$2$1 data-x="1"');
+      assert.notEqual(withAttribute, html);
+      assert.deepEqual(parseZeraPrices(withAttribute), parseZeraPrices(quoted), 'an attribute after the class');
+    }
+  });
+
   it('reads the USD and ZWG price of each product from the homepage widget', async () => {
     const points = parseZeraPrices(fixture('zera-home.html'));
     assertUnique(points);

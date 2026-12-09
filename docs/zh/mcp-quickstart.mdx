@@ -43,7 +43,7 @@ gemini mcp add --scope user --transport http worldmonitor https://worldmonitor.a
 ```
 </CodeGroup>
 
-ChatGPT、Grok、Perplexity 等应用可将地址 `https://worldmonitor.app/mcp` 添加为自定义连接器，各应用步骤见下文。
+ChatGPT 的插件目录中已收录 World Monitor。Grok、Perplexity 等应用可将地址 `https://worldmonitor.app/mcp` 添加为自定义连接器，各应用步骤见下文。
 
 <Tip>
 已登录[仪表盘](https://www.worldmonitor.app/dashboard)？**Settings → AI Agents** 中有同样的按钮和命令，并列出你已连接的助手。
@@ -62,7 +62,7 @@ ChatGPT、Grok、Perplexity 等应用可将地址 `https://worldmonitor.app/mcp`
     </Frame>
 
     <Accordion title="改为手动添加">
-      在 Claude 中打开 **Customize → Connectors**，点击 **+ Add**，再选择 **Add custom connector**。名称填 `World Monitor`，粘贴 `https://worldmonitor.app/mcp`，点击 **Continue**，再点击 **Add**。
+      在 Claude 旧版布局中，打开 **Customize → Connectors**，点击 **+ Add**，再选择 **Add custom connector**。名称填 `World Monitor`，粘贴 `https://worldmonitor.app/mcp`，点击 **Continue**，再点击 **Add**。在 Claude 新版布局中，侧边栏的 **Customize** 改名为 **Plugins**，连接器都列在该页面中；Anthropic 尚未公布在该页面添加自定义连接器的步骤。
 
       <Frame>
         <img src="/images/mcp/claude-add-menu.webp" alt="Claude 的 Customize 页面 Connectors 标签，+ Add 菜单中显示 Add custom connector" />
@@ -70,7 +70,7 @@ ChatGPT、Grok、Perplexity 等应用可将地址 `https://worldmonitor.app/mcp`
     </Accordion>
   </Step>
   <Step title="登录 World Monitor">
-    会弹出 World Monitor 窗口。点击 **Sign in to World Monitor**，用邮箱验证码或通行密钥登录，然后点击 **Authorize**。免费账户即可。
+    会弹出 World Monitor 窗口，并显示请求访问的应用。用邮箱验证码或通行密钥登录，然后点击 **Authorize**。免费账户即可。
 
     <Columns cols={2}>
       <Frame>
@@ -101,21 +101,25 @@ ChatGPT、Grok、Perplexity 等应用可将地址 `https://worldmonitor.app/mcp`
 </Steps>
 
 <Note>
-在 Claude Team 与 Enterprise 上，需先由所有者在 **Organization settings → Connectors** 中添加连接器，成员再在 **Customize → Connectors** 中点击它旁边的 **Connect**。Claude 免费版可添加一个自定义连接器。
+在 Claude Team 与 Enterprise 上，需先由所有者添加连接器。在旧版布局中，所有者在 **Organization settings → Connectors** 中添加，成员再在 **Customize → Connectors** 中点击它旁边的 **Connect**。在新版布局中，所有者在 **Organization settings** 的 **Plugins** 分组下的 **Connectors** 页面中添加。成员在侧边栏打开 **Plugins**，再进入 **Your plugins → Show all**，筛选连接器，打开 World Monitor，并用自己的 World Monitor 账户登录连接；为团队添加连接器并不会替任何人登录（参见 [Anthropic 连接器指南](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)）。两种布局下的例外：如果 World Monitor 企业账户管理员已完成 [Enterprise Managed Auth（从 Claude 登录）](/zh/enterprise-managed-auth) 的设置（包括在 Claude 中配置 **Auto-connect**），Claude 会为成员自动连接，无需单独登录 World Monitor。这只适用于企业席位状态为 **Active**（受邀成员需先接受邀请）、已验证的 World Monitor 主邮箱与 Claude 账户邮箱一致、且其 Claude 角色包含在 Auto-connect 范围内的成员。如果在超过 20 个有效席位的账户上自动连接失败，可能是 World Monitor 尚未记录该成员当前的邮箱（常见于未经邀请直接添加的席位或更改过邮箱的成员）：请让该成员登录一次 World Monitor 仪表板，然后重试。Claude 免费版可添加一个自定义连接器。
 </Note>
 
 ## ChatGPT
 
 <Steps>
-  <Step title="添加服务器">
-    打开 **Plugins**，点击 **+**，选择 **Add custom MCP server**。名称填 `World Monitor`，粘贴 `https://worldmonitor.app/mcp`，认证方式选择 **OAuth**，然后确认。
+  <Step title="添加插件">
+    打开 [ChatGPT 插件目录中的 World Monitor](https://chatgpt.com/plugins/plugin_asdk_app_6ae6004c179c81918401363068a661ba)，然后添加它。
+
+    <Accordion title="改为添加自定义服务器">
+      如果你的套餐或工作区没有提供该插件，请使用此方法。打开 **Plugins**，点击 **+**，选择 **Add custom MCP server**。名称填 `World Monitor`，粘贴 `https://worldmonitor.app/mcp`，认证方式选择 **OAuth**，然后确认。
+
+      ChatGPT 的菜单位置会随版本变化，部分套餐或工作区也会关闭自定义服务器。如果找不到该入口，请参阅 [OpenAI 的自定义 MCP 服务器指南](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt)。
+    </Accordion>
   </Step>
   <Step title="登录并提问">
     在弹出的窗口中用 World Monitor 账户登录，然后在对话的 **+** 菜单中选择 World Monitor。
   </Step>
 </Steps>
-
-ChatGPT 的菜单位置会随版本变化，部分套餐或工作区也会关闭自定义服务器。如果找不到该入口，请参阅 [OpenAI 的自定义 MCP 服务器指南](https://help.openai.com/en/articles/12584461-developer-mode-and-mcp-apps-in-chatgpt)。
 
 ## Codex
 
@@ -191,7 +195,7 @@ Perplexity、Mistral Le Chat、Grok、Microsoft 365 Copilot 以及大多数支�
 ## 遇到问题
 
 - **登录窗口没有弹出。** 删除连接器后重新添加，再点击 **Connect**。弹窗拦截器可能会阻止窗口。
-- **Claude 显示 "Connection has expired"。** 30 天未使用后登录会失效。打开 **Customize → Connectors → World Monitor** 并点击 **Reconnect**。
+- **Claude 显示 "Connection has expired"。** 30 天未使用后登录会失效。在 Claude 旧版布局中，打开 **Customize → Connectors**，选择 **World Monitor** 并点击 **Reconnect**。在新版布局中，在侧边栏打开 **Plugins**，再进入 **Your plugins → Show all**，打开 World Monitor，先断开连接再重新连接，然后登录（参见 [Anthropic 故障排除步骤](https://support.claude.com/en/articles/11176164-use-connectors-to-extend-claude-s-capabilities)）。
 - **通行密钥提示后 World Monitor 窗口显示登录已取消。** 通行密钥步骤被取消、超时，或被密码管理器关闭。点击 **Sign in** 重试，或改用邮箱验证码。
 - **没收到验证码邮件。** 检查垃圾邮件或隔离区，企业邮件过滤有时会拦下它。
 - **助手提示需要订阅。** 你的账户是免费套餐。升级后再问一次即可，无需重新连接。新套餐通常一分钟内生效，最迟 15 分钟。

@@ -33,6 +33,97 @@ describe('relay digest stale gate (#7084)', () => {
     assert.equal('firstSeen' in candidates.get('unset first seen'), false);
   });
 
+  it('adds fresh pool items the category cap kept off the dashboard, after served ones (#10978)', () => {
+    const now = Date.now();
+    const digest = { categories: { politics: { items: [{ title: 'served headline', source: 'CNN World', publishedAt: now - 60_000, storyMeta: { firstSeen: now - 30_000 } }] } } };
+    const pool = [
+      { title: 'served headline', source: 'Gulf News', publishedAt: now - 60_000 },
+      { title: 'ADNOC vessel attacked in Strait of Hormuz', source: 'Al Arabiya', publishedAt: now - 120_000, corroborationCount: 2 },
+      { title: 'old pool headline', source: 'Al Arabiya', publishedAt: now - 7 * 3_600_000 },
+    ];
+    const candidates = buildClassifyCandidateMap(digest, [], 'full', now, 6 * 60 * 60 * 1000, undefined, pool);
+    assert.equal(candidates.get('served headline').source, 'CNN World');
+    assert.equal(candidates.get('served headline').firstSeen, now - 30_000);
+    assert.equal(candidates.get('ADNOC vessel attacked in Strait of Hormuz').corroborationCount, 2);
+    assert.equal(candidates.has('old pool headline'), false);
+    assert.equal('fromPool' in candidates.get('served headline'), false);
+    assert.equal(candidates.get('ADNOC vessel attacked in Strait of Hormuz').fromPool, true);
+    const stale = { ...digest, coverage: { servedStale: true } };
+    assert.equal(buildClassifyCandidateMap(stale, [], 'full', now, 6 * 60 * 60 * 1000, undefined, pool).size, 0);
+  });
+
+  it('marks a headline from a feed in another language, served or pooled, so it is labelled but never alerts', () => {
+    const now = Date.now();
+    const digest = { categories: { europe: { items: [
+      { title: 'Es war Völkermord', source: 'Neue Zürcher Zeitung', publishedAt: now - 60_000 },
+      { title: 'Court rules on genocide', source: 'BBC World', publishedAt: now - 60_000 },
+      // lang ko, but an English Google News query.
+      { title: 'Supreme Court overturns jail term', source: 'Hankyoreh', publishedAt: now - 60_000 },
+    ] } } };
+    const pool = [
+      { title: 'Xi, Trump, dan Putin akhiri pertemuan', source: 'ANTARA News', publishedAt: now - 60_000 },
+      { title: 'Tanker hit in Hormuz', source: 'Strategic Chokepoints', originPublisher: 'Reuters', publishedAt: now - 60_000 },
+      { title: 'Unlisted feed headline', source: 'Not In The Catalog', publishedAt: now - 60_000 },
+    ];
+    const candidates = buildClassifyCandidateMap(digest, [], 'full', now, 6 * 60 * 60 * 1000, undefined, pool);
+    assert.deepEqual([...candidates].filter(([, c]) => c.otherLanguage).map(([title]) => title), ['Es war Völkermord', 'Xi, Trump, dan Putin akhiri pertemuan']);
+  });
+
+  it('scores a topic-feed headline on its publisher tier key and labels it with the publisher name', () => {
+    const now = Date.now();
+    const digest = { categories: { world: { items: [
+      // 2026-11-26: Google News said "BBC"; the alert read "BBC Middle East", the bbc family's tier key.
+      { title: 'Gravedigger buried 18,000 in Gaza - BBC', source: 'BBC — El Salvador', originPublisher: 'BBC Middle East', publisherName: 'BBC', publishedAt: now - 60_000 },
+      // A cache row written before publisherName existed.
+      { title: 'Tanker hit in Hormuz', source: 'Strategic Chokepoints', originPublisher: 'Reuters', publishedAt: now - 60_000 },
+      // An aggregator publisher with no curated tier is scored and labelled as the feed.
+      { title: 'Port reopens', source: 'Trade Routes', publisherName: 'TradingView', publishedAt: now - 60_000 },
+      { title: 'Court rules on genocide', source: 'BBC World', publishedAt: now - 60_000 },
+    ] } } };
+    const candidates = buildClassifyCandidateMap(digest, [], 'full', now, 6 * 60 * 60 * 1000);
+    assert.deepEqual([...candidates.values()].map(c => [c.source, c.sourceLabel]), [
+      ['BBC Middle East', 'BBC'],
+      ['Reuters', 'Reuters'],
+      ['Trade Routes', 'Trade Routes'],
+      ['BBC World', 'BBC World'],
+    ]);
+  });
+
+  it('marks the two feeds that alerted English subscribers in Norwegian and Polish', () => {
+    const now = Date.now();
+    const digest = { categories: { europe: { items: [
+      { title: 'Oil tanker struck near Hormuz', source: 'NRK', publishedAt: now - 60_000 },
+      { title: 'Missiles cross into Poland', source: 'TVN24', publishedAt: now - 60_000 },
+      // An English Google News query that returns Spanish headlines.
+      { title: 'Court rules on extradition', source: 'El País Uruguay', publishedAt: now - 60_000 },
+    ] } } };
+    const candidates = buildClassifyCandidateMap(digest, [], 'full', now, 6 * 60 * 60 * 1000, undefined, []);
+    assert.deepEqual([...candidates.values()].map(c => c.otherLanguage), [true, true, true]);
+  });
+
+  it('marks a headline in another language whatever its feed is tagged', () => {
+    const now = Date.now();
+    const item = title => ({ title, source: 'Business Wire', publishedAt: now - 60_000 });
+    const digest = { categories: { finance: { items: [
+      item('ISACA lanza la versión actualizada de COBIT 7 con un modelo de evaluación mejorado y una plataforma digital moderna'),
+      item('ISACA推出更新版COBIT 7，強化評估模型與現代化數位平台'),
+      item('ISACA launches updated COBIT 7'),
+    ] } } };
+    const candidates = buildClassifyCandidateMap(digest, [], 'full', now, 6 * 60 * 60 * 1000, undefined, []);
+    assert.deepEqual([...candidates.values()].map(c => c.otherLanguage), [true, true, undefined]);
+  });
+
+  it('an English copy of a headline replaces a copy that cannot alert', () => {
+    const now = Date.now();
+    const title = 'Ukraine says missiles damaged Kerch Bridge';
+    const digest = { categories: { europe: { items: [{ title, source: 'Hromadske', publishedAt: now - 60_000 }] } } };
+    const pool = [{ title, source: 'BBC World', publishedAt: now - 120_000 }, { title, source: 'Koha', publishedAt: now - 30_000 }];
+    const candidate = buildClassifyCandidateMap(digest, [], 'full', now, 6 * 60 * 60 * 1000, undefined, pool).get(title);
+    assert.deepEqual([candidate.source, candidate.otherLanguage, candidate.fromPool], ['BBC World', undefined, undefined], 'a served headline stays served');
+    const pooled = buildClassifyCandidateMap({ categories: {} }, [], 'full', now, 6 * 60 * 60 * 1000, undefined, [pool[1], pool[0]]).get(title);
+    assert.deepEqual([pooled.source, pooled.otherLanguage, pooled.fromPool], ['BBC World', undefined, true]);
+  });
+
   it('skips a server-marked stale replay', () => {
     assert.equal(isStaleDigestReplay({ coverage: { servedStale: true, staleReason: 'build-error' } }), true);
     assert.equal(isStaleDigestReplay({ coverage: { servedStale: true, staleReason: 'gate-held' } }), true);
@@ -86,7 +177,7 @@ describe('relay digest stale gate (#7084)', () => {
     ]]);
   });
 
-  it('preserves fresh digest recency filtering and digest-first title dedupe', () => {
+  it('preserves fresh digest recency filtering, clamps future publishedAt, and keeps digest-first title dedupe', () => {
     const now = Date.parse('2026-08-26T07:00:00Z');
     const recencyMs = 6 * 60 * 60 * 1000;
     const digest = {
@@ -95,6 +186,7 @@ describe('relay digest stale gate (#7084)', () => {
         conflicts: {
           items: [
             { title: 'fresh RSS event', source: 'Reuters', publishedAt: now - 60_000 },
+            { title: 'clock-skewed RSS event', source: 'Jordan News', publishedAt: now + 55 * 60_000 },
             { title: 'old RSS event', source: 'AP', publishedAt: now - recencyMs - 1 },
           ],
         },
@@ -107,8 +199,9 @@ describe('relay digest stale gate (#7084)', () => {
 
     const candidates = buildClassifyCandidateMap(digest, xCandidates, 'global', now, recencyMs);
 
-    assert.deepEqual([...candidates.keys()], ['fresh RSS event', 'fresh X event']);
+    assert.deepEqual([...candidates.keys()], ['fresh RSS event', 'clock-skewed RSS event', 'fresh X event']);
     assert.equal(candidates.get('fresh RSS event').source, 'Reuters');
+    assert.equal(candidates.get('clock-skewed RSS event').publishedAt, now);
   });
 
   it('marks only X-only candidates, so a headline in both keeps its digest build time', () => {

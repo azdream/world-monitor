@@ -57,11 +57,10 @@
     "ownershipClass": "private"
   },
   "a16z Insights": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News keyword search with no site: filter; its rows come from many publishers."
+    "ownershipClass": "private"
   },
   "a16z Podcast": {
     "country": "US",
@@ -261,11 +260,10 @@
     "note": "Ownership and base of this Telegram desk are not identifiable."
   },
   "All-In Podcast": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News keyword search with no site: filter; its rows come from many publishers."
+    "ownershipClass": "private"
   },
   "Aluminum & Zinc": {
     "country": "INTL",
@@ -670,11 +668,10 @@
     "ownershipClass": "private"
   },
   "Bloomberg Crypto": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News keyword search with no site: filter; its rows come from many publishers."
+    "ownershipClass": "private"
   },
   "Bloomberg Energy": {
     "country": "US",
@@ -701,18 +698,16 @@
     "ownershipClass": "private"
   },
   "BoE Watch": {
-    "country": "INTL",
-    "audience": "international",
+    "country": "GB",
+    "audience": "domestic",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News keyword search aggregating many publishers; no single owner."
+    "ownershipClass": "state"
   },
   "BoJ Watch": {
-    "country": "INTL",
-    "audience": "international",
+    "country": "JP",
+    "audience": "domestic",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News topic query aggregating many publishers; no single owner."
+    "ownershipClass": "state"
   },
   "Bond Market": {
     "country": "INTL",
@@ -1464,11 +1459,10 @@
     "note": "Google News keyword search aggregating many publishers; no single owner."
   },
   "ECB Watch": {
-    "country": "INTL",
+    "country": "EU",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News topic query aggregating many publishers; no single owner."
+    "ownershipClass": "intergovernmental"
   },
   "ECFR": {
     "country": "DE",
@@ -1985,8 +1979,7 @@
     "country": "INTL",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News topic search aggregating many publishers; no single owner."
+    "ownershipClass": "intergovernmental"
   },
   "Global News": {
     "country": "CA",
@@ -2213,11 +2206,10 @@
     "ownershipClass": "private"
   },
   "Hard Fork (NYT)": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News keyword search with no site: filter; its rows come from many publishers."
+    "ownershipClass": "private"
   },
   "Havana Times": {
     "country": "CU",
@@ -2260,11 +2252,10 @@
     "note": "Google News topic search aggregating many publishers; no single owner."
   },
   "How I Built This": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News topic query aggregating many publishers; no single owner."
+    "ownershipClass": "private"
   },
   "Hromadske": {
     "country": "UA",
@@ -2789,11 +2780,10 @@
     "ownershipClass": "private"
   },
   "Lex Fridman Tech": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News keyword search with no site: filter; its rows come from many publishers."
+    "ownershipClass": "private"
   },
   "Liberal GR": {
     "country": "GR",
@@ -3277,6 +3267,13 @@
     "language": "en",
     "ownershipClass": "unreviewed",
     "note": "Google News topic query aggregating many publishers; no single owner."
+  },
+  "NHK News": {
+    "country": "JP",
+    "audience": "domestic",
+    "language": "ja",
+    "ownershipClass": "public-service",
+    "note": "Japanese public broadcaster with statutory independence; domestic news service."
   },
   "NHK World": {
     "country": "JP",
@@ -4069,7 +4066,7 @@
     "language": "en",
     "ownershipClass": "state"
   },
-  "SEC Filings": {
+  "IPO Filing News": {
     "country": "INTL",
     "audience": "international",
     "language": "en",
@@ -4854,11 +4851,10 @@
     "note": "State-funded Polish public broadcaster with a statutory public-service remit."
   },
   "TWIST Episodes": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News topic search aggregating many publishers; no single owner."
+    "ownershipClass": "private"
   },
   "U.S. Trade Representative": {
     "country": "US",
@@ -4895,8 +4891,7 @@
     "country": "UA",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "nonprofit",
-    "note": "Feed actually ingests euromaidanpress.com (Euromaidan Press, NGO-run), not Ukrainska Pravda."
+    "ownershipClass": "private"
   },
   "Ukrinform": {
     "country": "UA",
@@ -5001,11 +4996,10 @@
     "ownershipClass": "private"
   },
   "Verge Shows": {
-    "country": "INTL",
+    "country": "US",
     "audience": "international",
     "language": "en",
-    "ownershipClass": "unreviewed",
-    "note": "Google News keyword search with no site: filter; its rows come from many publishers."
+    "ownershipClass": "private"
   },
   "Vietnam Tech": {
     "country": "INTL",
@@ -5178,17 +5172,17 @@
     "ownershipClass": "private"
   },
   "YC Launches": {
+    "country": "US",
+    "audience": "international",
+    "language": "en",
+    "ownershipClass": "private"
+  },
+  "YC News": {
     "country": "INTL",
     "audience": "international",
     "language": "en",
     "ownershipClass": "unreviewed",
     "note": "Google News keyword search with no site: filter; its rows come from many publishers."
-  },
-  "YC News": {
-    "country": "US",
-    "audience": "international",
-    "language": "en",
-    "ownershipClass": "private"
   },
   "Yedioth News": {
     "country": "IL",
@@ -9155,5 +9149,37 @@
     "audience": "international",
     "language": "fr",
     "ownershipClass": "public-service"
+  },
+  "Українська правда": {
+    "country": "UA",
+    "audience": "domestic",
+    "language": "uk",
+    "ownershipClass": "private"
+  },
+  "Africa Tech Policy": {
+    "country": "INTL",
+    "audience": "international",
+    "language": "en",
+    "ownershipClass": "unreviewed",
+    "note": "Google News topic search aggregating many publishers; no single owner."
+  },
+  "Africa Digital Infrastructure": {
+    "country": "INTL",
+    "audience": "international",
+    "language": "en",
+    "ownershipClass": "unreviewed",
+    "note": "Google News topic search aggregating many publishers; no single owner."
+  },
+  "TechCentral (South Africa)": {
+    "country": "ZA",
+    "audience": "domestic",
+    "language": "en",
+    "ownershipClass": "private"
+  },
+  "TechAfrica News": {
+    "country": "INTL",
+    "audience": "international",
+    "language": "en",
+    "ownershipClass": "private"
   }
 }

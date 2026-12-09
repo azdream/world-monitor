@@ -161,6 +161,12 @@ export interface NewsItem {
    * not newsworthiness. 0 is a real low score and must not be treated as absent.
    */
   credibilityScore?: number;
+  /** True when credibilityScore rests on no reviewed tier or risk entry for the publisher. */
+  credibilityUnassessed?: boolean;
+  /** Outlet a search feed's aggregator names for this item; `source` is then the search label. */
+  publisher?: string;
+  /** Curated tier spelling of `publisher`, for provenance lookups; absent when it has no tier. */
+  originPublisher?: string;
   corroborationCount?: number;
   storyMeta?: StoryMeta;
   /**
@@ -238,10 +244,14 @@ export interface Sector {
   name: string;
 }
 
+/** Yahoo Finance quote currency of a contract that is not quoted in US dollars. USX is US cents. */
+export type CommodityQuoteCurrency = 'USX' | 'EUR';
+
 export interface Commodity {
   symbol: string;
   name: string;
   display: string;
+  currency?: CommodityQuoteCurrency;
 }
 
 export interface MarketSymbol {
@@ -308,6 +318,9 @@ export interface HistoricalContext {
   cyclicalRisk?: string;
 }
 
+/** News-activity tier the SVG map derives for a hotspot; MapPopup renders its label. */
+export type HotspotActivity = 'breaking' | 'high' | 'elevated' | 'recent' | 'monitoring';
+
 export interface Hotspot {
   id: string;
   name: string;
@@ -319,7 +332,7 @@ export interface Hotspot {
   agencies?: string[];
   level?: 'low' | 'elevated' | 'high';
   description?: string;
-  status?: string;
+  activity?: HotspotActivity;
   // Escalation indicators (Quick Win #2)
   escalationScore?: 1 | 2 | 3 | 4 | 5;
   escalationTrend?: EscalationTrend;
@@ -393,8 +406,8 @@ export interface CyberThreat {
   source: CyberThreatSource;
   indicator: string;
   indicatorType: CyberThreatIndicatorType;
-  lat: number;
-  lon: number;
+  lat?: number;
+  lon?: number;
   country?: string;
   severity: CyberThreatSeverity;
   malwareFamily?: string;
@@ -528,6 +541,8 @@ export interface UnderseaCable {
   id: string;
   name: string;
   points: [number, number][];
+  /** MultiLineString marine route segments so disconnected branches never bridge across land. */
+  segments?: [number, number][][];
   major?: boolean;
   // Enhanced fields for cascade analysis
   landingPoints?: CableLandingPoint[];
@@ -732,6 +747,7 @@ export interface MapLayers {
   accelerators: boolean;
   techHQs: boolean;
   techEvents: boolean;
+  aiLabs: boolean;
   // Finance variant layers
   stockExchanges: boolean;
   financialCenters: boolean;
@@ -774,6 +790,8 @@ export interface MapLayers {
   /** Live tanker positions (AIS ship type 80-89) inside chokepoint bboxes.
    *  Refreshed every 60s via getVesselSnapshot. Energy Atlas parity-push. */
   liveTankers?: boolean;
+  /** Fujairah bypass loading calls & Gulf of Oman STS transfers (30m AIS monitor). */
+  hormuzBypass?: boolean;
 }
 
 export interface AIDataCenter {
@@ -1441,6 +1459,16 @@ export interface AIResearchLab {
   notableWork?: string[];
   publications?: number;
   faculty?: number;
+}
+
+/** One map pin: every AI research lab at the same coordinates. */
+export interface AIResearchLabSite {
+  id: string;
+  lat: number;
+  lon: number;
+  city?: string;
+  country: string;
+  labs: AIResearchLab[];
 }
 
 export interface StartupEcosystem {

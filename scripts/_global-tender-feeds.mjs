@@ -124,11 +124,21 @@ export async function fetchColombia({ now = Date.now(), fetchJsonFn } = {}) {
   return finish(source, records, now);
 }
 
+// The portal lists active tenders soonest-to-close first and rejects sort
+// parameters, so its first page holds only notices closing within about a day.
+// Read every active notice (about 450 in December 2026) and keep the most
+// recently published, which stay open long enough for the three-day last-good
+// retention to cover a failed run.
+const KENYA_PAGE_SIZE = 1000;
+
 export async function fetchKenya({ now = Date.now(), fetchJsonFn } = {}) {
   const source = 'kenya-ppip';
   const read = reader(fetchJsonFn);
-  const payload = await read(urlWithParams('https://tenders.go.ke/api/active-tenders', { perpage: MAX_RECORDS, page: 1 }));
-  const records = rows(payload?.data, 'data').map((raw) => {
+  const payload = await read(urlWithParams('https://tenders.go.ke/api/active-tenders', { perpage: KENYA_PAGE_SIZE, page: 1 }),
+    { timeoutMs: 30_000 });
+  const newestFirst = [...rows(payload?.data, 'data')].sort((a, b) =>
+    text(b?.published_at).localeCompare(text(a?.published_at)) || (Number(b?.id) || 0) - (Number(a?.id) || 0));
+  const records = newestFirst.map((raw) => {
     requireRow(Number.isSafeInteger(raw?.id) && text(raw?.title) && text(raw?.close_at), source);
     return normalizePublicTender({ source, sourceNoticeId: String(raw.id), officialUrl: `https://tenders.go.ke/tenders/${raw.id}`,
       countryCode: 'KE', region: 'Africa', title: raw.title, buyer: raw.pe?.name,
@@ -150,12 +160,36 @@ export async function fetchSouthAfrica({ now = Date.now(), fetchJsonFn } = {}) {
     noticeUrl: (release) => `https://www.etenders.gov.za/home/AdvertDetails/${encodeURIComponent(release.tender.id)}` }), now);
 }
 
+// Mercado Público answers failures with HTTP 200 and a { status, detail } body
+// whose detail carries a .NET stack trace after the message.
+function mercadoPublicoReader(fetchJsonFn) {
+  const read = reader(fetchJsonFn);
+  return async (url) => {
+    const payload = await read(url);
+    if (Number.isInteger(payload?.status) && payload.status >= 400) {
+      const error = new Error(`Mercado Público returned status ${payload.status}: ${text(payload.detail).split(/\s+at\s/)[0].trim()}`);
+      error.status = payload.status;
+      throw error;
+    }
+    return payload;
+  };
+}
+
 export async function fetchChile({ now = Date.now(), fetchJsonFn } = {}) {
   const source = 'chile-mercado-publico';
-  const read = reader(fetchJsonFn);
-  const month = new Date(now);
-  const url = `https://api.mercadopublico.cl/APISOCDS/OCDS/listaOCDSAgnoMes/${month.getUTCFullYear()}/${month.getUTCMonth() + 1}/0/${MAX_DETAILS}`;
-  const payload = await read(url);
+  const read = mercadoPublicoReader(fetchJsonFn);
+  const listing = (monthsBack) => {
+    const month = new Date(now);
+    month.setUTCDate(1);
+    month.setUTCMonth(month.getUTCMonth() - monthsBack);
+    return read(`https://api.mercadopublico.cl/APISOCDS/OCDS/listaOCDSAgnoMes/${month.getUTCFullYear()}/${month.getUTCMonth() + 1}/0/${MAX_DETAILS}`);
+  };
+  // A new month's listing answers the 404 envelope for its first days (all of
+  // 1-4 December 2026), so read the previous month until it appears.
+  const payload = await listing(0).catch((error) => {
+    if (error?.status !== 404) throw error;
+    return listing(1);
+  });
   const releases = await detailsInBatches(rows(payload?.data, 'data'), async (row) => {
     requireRow(/^ocds-70d2nz-[\w-]+$/.test(text(row?.ocid)), source);
     const id = row.ocid.slice('ocds-70d2nz-'.length);

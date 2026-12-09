@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
+import * as XLSX from '@e965/xlsx';
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { test } from 'node:test';
 import { parseFews, FEWS_COUNTRIES } from '../scripts/lib/food-prices-adapters/fews.mjs';
 import { parseTaiwan } from '../scripts/lib/food-prices-adapters/twmoa.mjs';
@@ -224,7 +226,7 @@ test('Malaysia detects basket-survey days from total basket quotes and pairs eac
 });
 
 test('Malaysia basket items read four weeks back, are registered as survey items, and keep re-sent baselines in history', () => {
-  const sources = JSON.parse(readFileSync(new URL('../shared/food-price-sources.json', import.meta.url)));
+  const sources = JSON.parse(readFileSync(new URL('../scripts/shared/food-price-sources.json', import.meta.url)));
   assert.deepEqual([...sources.find(source => source.id === 'pricecatcher').surveyItems].sort(), [...PRICECATCHER_BASKET_NAMES].sort());
   const quotes = (date, code) => Array.from({ length: 12 }, (_, index) => ({ date, premise_code: index + 1, item_code: Number(code), price: 3 }));
   const acc = addPriceRows(priceAccumulator({ before: '2026-11-21', since: '2026-11-06', basketSince: '2026-10-24' }),
@@ -264,6 +266,18 @@ test('Argentina decodes real legacy XLS, uses modal per-kg prices and omits conf
   const conflict = [...row]; conflict[12] = 9.5;
   assert.deepEqual(parseMercado([header, row, conflict, other]).map(row => row.item), ['TOMATE · NEGRA · BO 20 kg · 1A']);
   assert.equal(parseMercado([header, row])[0].price, 9);
+});
+
+test('Argentina parses each archive in a heap-capped child', () => {
+  // SheetJS reads a .xls entry by its content, and sheetRows does not stop it building
+  // a cell for every cell a <hyperlink ref> spans: this 6 KB entry asks for about 270 MB.
+  const book = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['ESP']]), 'S');
+  const files = unzipSync(XLSX.write(book, { type: 'buffer', bookType: 'xlsx' }));
+  const sheet = strFromU8(files['xl/worksheets/sheet1.xml']);
+  const bomb = zipSync({ ...files, 'xl/worksheets/sheet1.xml': strToU8(sheet.replace('</worksheet>', '<hyperlinks><hyperlink ref="A1:Z60000" location="A1"/></hyperlinks></worksheet>')) });
+  assert.ok(readMercadoArchive(file('mcba-fruit.zip'), { maxHeapMb: 64 }).length);
+  assert.throws(() => readMercadoArchive(zipSync({ 'MO041126.xls': bomb }), { maxHeapMb: 64 }), /document parse exceeded 64 MB of heap/);
 });
 
 test('Argentina falls back to the previous archive when current-month archives are unpublished', async () => {
@@ -311,9 +325,13 @@ test('CPI-only sources traverse the real collector; empty, changed and future re
   assert.throws(() => mergeFoodSnapshot({ contexts: [context] }, { observations: [], contexts: [{ ...context, referenceDate: '2026-09-01' }] }), /regressed/);
 });
 
-test('all new sources have identical browser/worker registration and real collectors', () => {
-  const sources = JSON.parse(readFileSync(new URL('../shared/food-price-sources.json', import.meta.url)));
-  assert.deepEqual(JSON.parse(readFileSync(new URL('../scripts/shared/food-price-sources.json', import.meta.url))), sources);
+test('all new sources are registered in scripts/shared/food-price-sources.json with real collectors', () => {
+  const sources = JSON.parse(readFileSync(new URL('../scripts/shared/food-price-sources.json', import.meta.url)));
+  assert.match(
+    readFileSync(new URL('../server/worldmonitor/economic/v1/food-prices.ts', import.meta.url), 'utf8'),
+    /from\s+['"]\.\.\/\.\.\/\.\.\/\.\.\/scripts\/shared\/food-price-sources\.json['"]/,
+    'server food-prices consumer must load the canonical scripts/shared/food-price-sources.json',
+  );
   const ids = [...Object.keys(FEWS_COUNTRIES), 'twmoa', 'geostat', 'pricecatcher', 'mcba', 'cso', 'statec', ...Object.keys(FOAG_CUBES), 'csblv', 'makstat'];
   assert.equal(ids.length, 15);
   for (const id of ids) {

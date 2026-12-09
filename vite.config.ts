@@ -10,9 +10,17 @@ import { brotliCompress } from 'zlib';
 import { promisify } from 'util';
 import pkg from './package.json';
 import { getSentryBuildMetadata } from './shared/sentry-build-metadata';
+import { closeExternalProxyRules, installE2eOutboundFetchGuard } from './shared/e2e-dev-network-guard';
 import { removeSourceMaps, shouldEmitPublicSourceMaps, viteSourcemapSetting } from './shared/source-map-policy';
+import { isAnalyticsBuildEnabled, stripUmamiScriptTagsInDir } from './shared/analytics-static-pages';
 import { appendChunkOwnership, chunkHasFirstPartyModule } from './shared/chunk-ownership';
+import {
+  createSkewProtectionRenderBuiltUrl,
+  createVercelSkewProtectionPlugin,
+  resolveVercelSkewDeploymentId,
+} from './shared/vercel-skew-protection';
 import { VARIANT_META, type VariantMeta } from './src/config/variant-meta';
+import { CLIENT_COMPAT } from './src/bootstrap/client-compat';
 import {
   WEB_DASHBOARD_VARIANTS,
   renderVariantDashboardHtml,
@@ -153,15 +161,17 @@ const PANEL_CLUSTER: Record<string, PanelChunkName> = {
   // in this cluster — splitting them across clusters caused TDZ on init.
   ChatAnalyst: 'panels-intel', CII: 'panels-intel',
   Cascade: 'panels-intel', Correlation: 'panels-intel',
-  CountryBrief: 'panels-intel', CountryBriefPage: 'panels-intel',
+  CountryBrief: 'panels-intel',
   CountryDeepDive: 'panels-intel',
   CrossSourceSignals: 'panels-intel', CustomWidget: 'panels-intel',
   Deduction: 'panels-intel',
+  MediaPerspective: 'panels-intel',
   DisasterCorrelation: 'panels-intel',
   EconomicCorrelation: 'panels-intel',
   EscalationCorrelation: 'panels-intel',
   MilitaryCorrelation: 'panels-intel',
   Forecast: 'panels-intel',
+  InvestigationWarRoom: 'panels-intel',
   HeroSpotlight: 'panels-intel', Insights: 'panels-intel',
   LiveWebcams: 'panels-intel', McpData: 'panels-intel',
   Monitor: 'panels-intel', PinnedWebcams: 'panels-intel',
@@ -193,7 +203,7 @@ function panelKeyForComponentId(id: string): string | null {
   if (!match) return null;
   const fileBase = match[1];
   if (fileBase === 'Panel') return null;
-  if (fileBase === 'CountryBriefPage' || fileBase === 'RegionalIntelligenceBoard') return fileBase;
+  if (fileBase === 'RegionalIntelligenceBoard') return fileBase;
   if (fileBase.endsWith('Panel')) return fileBase.slice(0, -'Panel'.length);
   return null;
 }
@@ -255,10 +265,34 @@ function stripPrivateSourceMapsPlugin(): Plugin {
   };
 }
 
+function stripStaticUmamiTagsPlugin(): Plugin {
+  let outDir = 'dist';
+  return {
+    name: 'wm-strip-static-umami-tags',
+    apply: 'build',
+    configResolved(config) {
+      outDir = resolve(config.root, config.build.outDir);
+    },
+    closeBundle: {
+      order: 'post',
+      sequential: true,
+      async handler() {
+        const rewritten = await stripUmamiScriptTagsInDir(outDir);
+        console.log(`[wm-strip-static-umami-tags] removed the Umami tag from ${rewritten.length} page(s) in ${outDir}`);
+      },
+    },
+  };
+}
+
 // Pages whose title, description and canonical are their own; the dashboard
 // brand meta below would otherwise mark them duplicates of /dashboard, or title
-// the desktop sign-in tab as the dashboard.
-const PAGES_WITH_OWN_HEAD_META = new Set(['verify.html', 'desktop-sign-in.html']);
+// standalone sign-in/MCP tabs as the live world map dashboard.
+const PAGES_WITH_OWN_HEAD_META = new Set([
+  'verify.html',
+  'desktop-sign-in.html',
+  'mcp-grant.html',
+  'mcp-upgrade.html',
+]);
 
 function htmlVariantPlugin(activeMeta: VariantMeta, activeVariant: string, isDesktopBuild: boolean): Plugin {
   return {
@@ -442,10 +476,10 @@ function variantDashboardHtmlPlugin(): Plugin {
 }
 
 function shouldDeferDashboardStylesheet(tag: string, bundle: OutputBundle): boolean {
-  const href = tag.match(/\bhref=["']([^"']+\.css)["']/i)?.[1];
+  const href = tag.match(/\bhref=["']([^"']+\.css(?:\?[^"']*)?)["']/i)?.[1];
   if (!href) return false;
 
-  const bundleKey = href.replace(/^\//, '');
+  const bundleKey = href.replace(/^\//, '').split('?')[0]!;
   const asset = bundle[bundleKey];
   if (!asset || asset.type !== 'asset') return false;
 
@@ -458,9 +492,9 @@ function shouldDeferDashboardStylesheet(tag: string, bundle: OutputBundle): bool
 // Rewrite large render-blocking dashboard <link rel=stylesheet> tags into a
 // deferred form (media="print" + data-wm-deferred-style="dashboard") plus a
 // <noscript> copy of the original blocking link, so the ~492KB app CSS no
-// longer blocks first paint. src/main.ts activateDeferredDashboardStyles()
-// flips media -> "all" at startup; the attribute name + values written here MUST
-// stay in lockstep with that runtime selector. Only assets >=100KB are deferred
+// longer blocks first paint. src/bootstrap/dashboard-styles.ts flips media
+// -> "all" at startup and holds the skeleton->app swap until the sheet loads;
+// the attribute name + value written here MUST stay in lockstep with its selector. Only assets >=100KB are deferred
 // (shouldDeferDashboardStylesheet) so small stylesheets stay blocking; links
 // that already set media= (an intentionally print/screen-scoped sheet) or are
 // already deferred are skipped. NOTE: during the defer window only the UNLAYERED
@@ -468,7 +502,7 @@ function shouldDeferDashboardStylesheet(tag: string, bundle: OutputBundle): bool
 // future *unconditional* inline rule will beat the bundle (see PR #4346) — keep
 // inline rules scoped to a transient/closed state.
 function deferDashboardStylesheetLinks(html: string, bundle: OutputBundle): string {
-  return html.replace(/<link\b(?=[^>]*\brel=["']stylesheet["'])(?=[^>]*\bhref=["'][^"']+\.css["'])[^>]*>/gi, (tag) => {
+  return html.replace(/<link\b(?=[^>]*\brel=["']stylesheet["'])(?=[^>]*\bhref=["'][^"']+\.css(?:\?[^"']*)?["'])[^>]*>/gi, (tag) => {
     if (/\bdata-wm-deferred-style=/.test(tag) || /\bmedia=/.test(tag)) return tag;
     if (!shouldDeferDashboardStylesheet(tag, bundle)) return tag;
     const deferredTag = tag.replace(/\s*\/?>$/, ' media="print" data-wm-deferred-style="dashboard">');
@@ -528,7 +562,7 @@ function polymarketPlugin(): Plugin {
  * took with a JSON 404, instead of letting Vite serve the matching api/ source
  * file as a JavaScript module. Serving it handed the app source text where it
  * expected JSON, and transforming it made Vite's dependency optimizer discover
- * server-only packages (@upstash/redis, aws4fetch, ...) mid-session, rebuild
+ * server-only packages (@upstash/redis, ...) mid-session, rebuild
  * its pre-bundle and reload, which left other open pages requesting chunks
  * that no longer existed (blank map harness in e2e runs).
  */
@@ -613,6 +647,7 @@ function sebufApiPlugin(): Plugin {
       thermalServerMod, thermalHandlerMod,
       webcamServerMod, webcamHandlerMod,
       orbitalServerMod, orbitalHandlerMod,
+      investigationsServerMod, investigationsHandlerMod,
     ] = await Promise.all([
         import('./server/router'),
         import('./server/cors'),
@@ -697,6 +732,8 @@ function sebufApiPlugin(): Plugin {
         import('./server/worldmonitor/webcam/v1/handler'),
         import('./src/generated/server/worldmonitor/orbital/v1/service_server'),
         import('./server/worldmonitor/orbital/v1/handler'),
+        import('./src/generated/server/worldmonitor/investigations/v1/service_server'),
+        import('./server/worldmonitor/investigations/v1/handler'),
       ]);
 
     const serverOptions = {
@@ -744,6 +781,7 @@ function sebufApiPlugin(): Plugin {
       ...thermalServerMod.createThermalServiceRoutes(thermalHandlerMod.thermalHandler, serverOptions),
       ...webcamServerMod.createWebcamServiceRoutes(webcamHandlerMod.webcamHandler, serverOptions),
       ...orbitalServerMod.createOrbitalServiceRoutes(orbitalHandlerMod.orbitalHandler, serverOptions),
+      ...investigationsServerMod.createInvestigationsServiceRoutes(investigationsHandlerMod.investigationsHandler, serverOptions),
     ];
     cachedCorsMod = corsMod;
     return routerMod.createRouter(allRoutes);
@@ -1058,8 +1096,7 @@ function webMcpDevSecurityHeadersPlugin(): Plugin {
   };
 }
 
-export default defineConfig(({ mode }) => {
-  const dashboardPrecache = createDashboardPrecache();
+export default defineConfig(({ mode, command }) => {
   const env = loadEnv(mode, process.cwd(), '');
   // Inject environment variables from .env files into process.env.
   // This ensures that API keys and other secrets in .env.local are
@@ -1076,6 +1113,11 @@ export default defineConfig(({ mode }) => {
       : 3000;
 
   const isE2E = process.env.VITE_E2E === '1';
+  // Set only by playwright.config.ts. Other VITE_E2E launches (wm-verify.sh,
+  // profiling scripts) want the readiness markers but still need live data.
+  const isOfflineE2E = isE2E && command === 'serve' && process.env.WM_E2E_OFFLINE === '1';
+  // Installed before any dev handler loads, so every server-side fetch is guarded.
+  if (isOfflineE2E) installE2eOutboundFetchGuard();
   const isDesktopBuild = process.env.VITE_DESKTOP_RUNTIME === '1';
   const activeVariant = process.env.VITE_VARIANT || 'full';
   const activeMeta = VARIANT_META[activeVariant] || VARIANT_META.full;
@@ -1087,10 +1129,24 @@ export default defineConfig(({ mode }) => {
   const uploadSourceMapsToSentry = Boolean(process.env.SENTRY_AUTH_TOKEN);
   const sentryBuild = getSentryBuildMetadata(pkg.version, process.env.VERCEL_GIT_COMMIT_SHA ?? 'dev');
   const publishSentryRelease = process.env.VERCEL_ENV === 'production' && Boolean(sentryBuild.dist);
+  const skewDeploymentId = isDesktopBuild ? null : resolveVercelSkewDeploymentId(process.env);
+  const dashboardPrecache = createDashboardPrecache(skewDeploymentId);
 
   return {
+    ...(skewDeploymentId
+      ? {
+          experimental: {
+            renderBuiltUrl: createSkewProtectionRenderBuiltUrl(skewDeploymentId),
+          },
+        }
+      : {}),
     html: {
       cspNonce: STATIC_SCRIPT_NONCE,
+    },
+    optimizeDeps: {
+      // The initial scan misses the ML worker. Discovering its dependency later
+      // replaces shared chunks while an open dashboard can still request them.
+      include: ['@xenova/transformers'],
     },
     define: {
       __APP_VERSION__: JSON.stringify(pkg.version),
@@ -1102,6 +1158,8 @@ export default defineConfig(({ mode }) => {
       // detects the marker and skips the comparison so dev tabs don't
       // reload on every focus.
       __BUILD_HASH__: JSON.stringify(process.env.VERCEL_GIT_COMMIT_SHA ?? 'dev'),
+      // Strip Sentry's internal debug logger strings; tracing remains active.
+      __SENTRY_DEBUG__: false,
     },
     plugins: [
       // Ship readable dashboard stack traces to Sentry. Without this every
@@ -1141,14 +1199,27 @@ export default defineConfig(({ mode }) => {
         name: 'wm-emit-build-hash',
         apply: 'build',
         generateBundle() {
+          const BUILD_SHA = process.env.VERCEL_GIT_COMMIT_SHA ?? 'dev';
           this.emitFile({
             type: 'asset',
             fileName: 'build-hash.txt',
-            source: process.env.VERCEL_GIT_COMMIT_SHA ?? 'dev',
+            source: BUILD_SHA,
+          });
+          // The compatibility marker a tab on an older build reads after it
+          // sees a new hash. Unchanged marker: the tab updates when hidden and
+          // quiet. Changed marker: it reloads at once. Its own file, so
+          // build-hash.txt stays a bare SHA for its other readers. The second
+          // line names the build, so the reader can tell that the marker and
+          // the hash it read a moment earlier came from the same deploy.
+          this.emitFile({
+            type: 'asset',
+            fileName: 'client-compat.txt',
+            source: `${CLIENT_COMPAT}\n${BUILD_SHA}\n`,
           });
         },
       },
       htmlVariantPlugin(activeMeta, activeVariant, isDesktopBuild),
+      ...(skewDeploymentId ? [createVercelSkewProtectionPlugin(skewDeploymentId)] : []),
       firstPartyChunkManifestPlugin(),
       dashboardPrecache.plugin,
       chunkSizeWarningPolicyPlugin(),
@@ -1167,6 +1238,7 @@ export default defineConfig(({ mode }) => {
       devApiSourceGuardPlugin(),
       brotliPrecompressPlugin(),
       ...(emitPublicSourceMaps ? [] : [stripPrivateSourceMapsPlugin()]),
+      ...(isAnalyticsBuildEnabled(process.env) ? [] : [stripStaticUmamiTagsPlugin()]),
       VitePWA({
         registerType: 'autoUpdate',
         injectRegister: false,
@@ -1195,16 +1267,16 @@ export default defineConfig(({ mode }) => {
           categories: activeMeta.categories,
           screenshots: [
             {
-              src: '/pwa/dashboard-wide.jpg',
+              src: '/pwa/dashboard-wide.webp',
               sizes: '1440x900',
-              type: 'image/jpeg',
+              type: 'image/webp',
               form_factor: 'wide',
               label: 'World Monitor desktop dashboard with conflict zones, intelligence hotspots, and live news',
             },
             {
-              src: '/pwa/dashboard-narrow.jpg',
+              src: '/pwa/dashboard-narrow.webp',
               sizes: '390x844',
-              type: 'image/jpeg',
+              type: 'image/webp',
               form_factor: 'narrow',
               label: 'World Monitor mobile map with conflict zones and intelligence hotspots',
             },
@@ -1242,6 +1314,7 @@ export default defineConfig(({ mode }) => {
           sourcemap: emitPublicSourceMaps,
           globPatterns: ['assets/**/*.{js,css}'],
           manifestTransforms: [dashboardPrecache.manifestTransform],
+          ignoreURLParametersMatching: [/^utm_/, /^fbclid$/, /^dpl$/],
           navigateFallback: null,
           skipWaiting: true,
           clientsClaim: true,
@@ -1299,7 +1372,8 @@ export default defineConfig(({ mode }) => {
               },
             },
             {
-              urlPattern: /\/assets\/locale-.*\.js$/i,
+              urlPattern: ({ url, sameOrigin }: { url: URL; sameOrigin: boolean }) =>
+                sameOrigin && /^\/assets\/locale-.*\.js$/i.test(url.pathname),
               handler: 'CacheFirst',
               options: {
                 cacheName: 'locale-files',
@@ -1395,6 +1469,7 @@ export default defineConfig(({ mode }) => {
           settings: resolve(__dirname, 'settings.html'),
           liveChannels: resolve(__dirname, 'live-channels.html'),
           mcpGrant: resolve(__dirname, 'mcp-grant.html'),
+          mcpUpgrade: resolve(__dirname, 'mcp-upgrade.html'),
           verify: resolve(__dirname, 'verify.html'),
           desktopSignIn: resolve(__dirname, 'desktop-sign-in.html'),
         },
@@ -1461,9 +1536,6 @@ export default defineConfig(({ mode }) => {
               if (id.includes('/topojson-client/')) {
                 return 'topojson';
               }
-              if (id.includes('/i18next')) {
-                return 'i18n';
-              }
               if (id.includes('/@sentry/') || id.includes('/@sentry-internal/')) {
                 return 'sentry';
               }
@@ -1507,7 +1579,7 @@ export default defineConfig(({ mode }) => {
             // barrel. Co-chunk both files so the merged list and its raw data
             // ship together off the entry chunk. (#4478)
             if (id.endsWith('/src/config/military-bases.ts') || id.endsWith('/src/config/bases-expanded.ts')
-                || id.endsWith('/shared/military-bases-data.ts')) {
+                || id.endsWith('/shared/military-bases-data.js')) {
               return 'military-bases-data';
             }
             // Correlation engine (engine + 4 adapters) is dynamic-imported at its
@@ -1604,7 +1676,8 @@ export default defineConfig(({ mode }) => {
           '**/src-tauri/target/**',
         ],
       },
-      proxy: {
+      // E2E runs must not depend on live upstreams; see shared/e2e-dev-network-guard.ts.
+      proxy: closeExternalProxyRules(isOfflineE2E, {
         // Widget agent — forward to Railway relay for SSE streaming
         '/widget-agent': {
           target: 'https://proxy.worldmonitor.app',
@@ -1977,7 +2050,7 @@ export default defineConfig(({ mode }) => {
             });
           },
         },
-      },
+      }),
     },
   };
 });

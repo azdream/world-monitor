@@ -1079,6 +1079,7 @@ export interface CountryPortActivityResponse {
   fetchedAt: string;
   available: boolean;
   stale: boolean;
+  dataAsOf: string;
 }
 
 export interface PortActivityEntry {
@@ -1092,6 +1093,8 @@ export interface PortActivityEntry {
   exportTankerDwt: number;
   anomalySignal: boolean;
   prevTankerCalls30d?: number;
+  importTankerTonnes: number;
+  exportTankerTonnes: number;
 }
 
 export interface GetChinaDecisionSignalsRequest {
@@ -1369,6 +1372,7 @@ export interface GetIntelTimelineRequest {
   to: number;
   limit: number;
   cursor?: string;
+  region?: string;
 }
 
 export interface GetIntelTimelineResponse {
@@ -2344,6 +2348,7 @@ export class IntelligenceServiceClient {
     if (req.to != null && req.to !== 0) params.set("to", String(req.to));
     if (req.limit != null && req.limit !== 0) params.set("limit", String(req.limit));
     if (req.cursor != null && req.cursor !== "") params.set("cursor", String(req.cursor));
+    if (req.region != null && req.region !== "") params.set("region", String(req.region));
     const url = this.baseURL + path + (params.toString() ? "?" + params.toString() : "");
 
     const headers: Record<string, string> = {
