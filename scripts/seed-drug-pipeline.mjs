@@ -14,6 +14,7 @@
 // modality to name heuristics; openFDA failure publishes an empty approvals list.
 
 import { loadEnvFile, CHROME_UA, runSeed } from './_seed-utils.mjs';
+import { getOptionalUpstashCreds, upstashCommand } from './_upstash-rest.mjs';
 import { buildApproval, buildChemblIndex, buildPipelineEntry } from './_drug-pipeline-helpers.mjs';
 
 loadEnvFile(import.meta.url);
@@ -206,6 +207,11 @@ if (process.argv[1]?.endsWith('seed-drug-pipeline.mjs')) {
     declareRecords,
     schemaVersion: 1,
     maxStaleMin: 2880,
+    // /api/health treats the probe as on-demand until this marker exists.
+    afterPublish: async () => {
+      const creds = getOptionalUpstashCreds();
+      if (creds) await upstashCommand(creds, ['SET', 'seed-activated:pharma:drug-pipeline', '1']);
+    },
   }).catch((err) => { console.error('FATAL:', err.message || err); process.exit(1); });
 }
 
