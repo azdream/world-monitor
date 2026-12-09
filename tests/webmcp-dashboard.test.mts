@@ -46,7 +46,7 @@ const EXPECTED_VARIANT_PANEL_SNAPSHOTS: Record<DashboardVariant, {
 }> = {
   full: { enabledCount: 17, enabledSha256: '2c43f5022e44cc837d10e9da9b07e25355de11d06914a09887d9a32860d510a2' },
   tech: { enabledCount: 38, enabledSha256: 'de9f78179aa2c75301883511ad0bab48fc67cba5cd4eb4445906abf17458a290' },
-  finance: { enabledCount: 60, enabledSha256: 'e9cbe30455e107add242019de29d44335abf9da2a8a44c9c204076ed279bcfe8' },
+  finance: { enabledCount: 61, enabledSha256: 'ed5a62cf97890a7de22b6b5ad31edf6745f1c76278b76e5a1c1856bb6696cfb1' },
   commodity: { enabledCount: 33, enabledSha256: 'b534510a2e814392e3966beb211e300e75a2b33f05c283613dd4f6cee50ddfe0' },
   happy: { enabledCount: 10, enabledSha256: 'f62bbf19c2f7ca75fefeb12a7ba32da991a72f494f91e6d310910d5b7a0468ad' },
   energy: { enabledCount: 27, enabledSha256: '9883327d2f1e0547b4111b469e21960954664f886aace434760d519e8bee3ed6' },
@@ -57,9 +57,9 @@ const EXPECTED_VARIANT_DEFAULT_SNAPSHOTS: Record<DashboardVariant, {
   enabled: number;
   sha256: string;
 }> = {
-  full: { total: 116, enabled: 17, sha256: '53e1fd180e62cecc5d0726662928b932b0af70ec0a3a6b554c9908731466e9d1' },
+  full: { total: 117, enabled: 17, sha256: '41b5142f9593ac3e03507d4d5b093499f775cb2d96b711210db300f712b5ccd9' },
   tech: { total: 42, enabled: 38, sha256: 'ed57fe9a5e41ee6352313c8eeb3342b335d30b278fde2267013ec58c212761ac' },
-  finance: { total: 70, enabled: 60, sha256: 'f21275833faedcd2bde547cc729dabd1ec1a9da76d3260d25354bc8c0fca70fa' },
+  finance: { total: 71, enabled: 61, sha256: 'aad992559ffe33893e43daffe3d960f5e09eb0a60fdab25d43dda4ef06424008' },
   commodity: { total: 37, enabled: 33, sha256: '9f7a57bffc997a2f31ba0d6d8aad585dd21af81e034593a511df81f45595fee9' },
   happy: { total: 11, enabled: 10, sha256: '551653ab9cb3e30a09e96e2a5fe082f8cb4083429812e24fc2be97b4f38758e9' },
   energy: { total: 31, enabled: 27, sha256: 'daada261428c8270a10ed29643b453b3a4f46de3cda813c8a70e45550f54cd6e' },

@@ -177,13 +177,13 @@ export const PUBLIC_PRODUCT_FACTS = {
   "heroProofStats": {
     "mapLayers": 62,
     "feeds": 976,
-    "providers": 1367,
+    "providers": 1368,
     "alertOrigins": 5
   },
   "depthProofStats": {
     "mapLayers": 62,
     "feeds": 976,
-    "providers": 1367,
+    "providers": 1368,
     "alertOrigins": 5,
     "chokepoints": 13,
     "instabilityCountries": 31,
@@ -194,7 +194,7 @@ export const PUBLIC_PRODUCT_FACTS = {
     "hotspots": 29,
     "stockExchanges": 29,
     "mcpTools": 108,
-    "commands": 628,
+    "commands": 629,
     "languages": 28
   },
   "resilienceCoverage": {
