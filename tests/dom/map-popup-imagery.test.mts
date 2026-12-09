@@ -3,7 +3,7 @@
  * its image when the popup closes or another popup replaces it, and a late
  * answer for the previous object must never paint into the current popup.
  */
-import i18next from 'i18next';
+import { i18nEngine } from '@/services/i18n';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ArchiveImageResult } from '@/services/orbital/archive-image';
 import type { ImageryTarget, ObjectImagery } from '@/services/orbital/object-imagery';
@@ -26,7 +26,7 @@ vi.mock('@/services/orbital/object-imagery', () => ({
 }));
 
 import { MapPopup } from '@/components/MapPopup';
-import { imageryTargetFor, mountImageryRow, renderImageryRow } from '@/components/map-popup-imagery';
+import { formatSceneTime, imageryTargetFor, mountImageryRow, renderImageryRow } from '@/components/map-popup-imagery';
 import { loadArchiveImage } from '@/services/orbital/archive-image';
 import { IMAGE_CREDIT } from '@/services/orbital/credits';
 
@@ -38,9 +38,9 @@ const imagery = (datetime = '2026-11-14T10:00:00Z'): ObjectImagery => ({
 const okImage = (objectUrl: string, release: () => void): ArchiveImageResult => ({ status: 'ok', image: { objectUrl, index: 0, release } });
 const flush = async () => { for (let i = 0; i < 5; i++) await Promise.resolve(); };
 
-beforeAll(async () => {
-  if (!i18next.isInitialized) {
-    await i18next.init({ lng: 'en', fallbackLng: 'en', resources: { en: { translation: en as Record<string, unknown> } }, interpolation: { escapeValue: false } });
+beforeAll(() => {
+  if (!i18nEngine.isInitialized) {
+    i18nEngine.init({ lng: 'en', fallbackLng: 'en', resources: { en: en as Record<string, unknown> } });
   }
 });
 beforeEach(() => {
@@ -335,5 +335,15 @@ describe('MapPopup imagery row lifecycle', () => {
     await flush();
     expect(release).toHaveBeenCalledTimes(1);
     expect(document.querySelector('[data-orbital-image] img')).toBeNull();
+  });
+});
+
+describe('#11882: a scene capture time on the map', () => {
+  it('reads as a UTC date and minute, not the STAC string with microseconds', () => {
+    expect(formatSceneTime('2026-12-05T08:41:13.252476Z')).toBe('Dec 5, 2026, 08:41 AM UTC');
+  });
+
+  it('shows a value that does not parse as sent', () => {
+    expect(formatSceneTime('unknown')).toBe('unknown');
   });
 });

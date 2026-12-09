@@ -336,7 +336,7 @@ it('preserves dashboard key identity through code exchange and refresh', async (
   assert.equal(response.status, 200);
   const tokens = await response.json();
   assert.deepEqual(JSON.parse(redis.store.get(`oauth:token:${tokens.access_token}`)), {
-    kind: 'user_key', api_key_hash: keyHash,
+    kind: 'user_key', api_key_hash: keyHash, scope: 'mcp',
   });
   const refresh = JSON.parse(redis.store.get(`oauth:refresh:${tokens.refresh_token}`));
   assert.equal(refresh.kind, 'user_key');
@@ -346,7 +346,7 @@ it('preserves dashboard key identity through code exchange and refresh', async (
   assert.equal(rotated.status, 200);
   const next = await rotated.json();
   assert.deepEqual(JSON.parse(redis.store.get(`oauth:token:${next.access_token}`)), {
-    kind: 'user_key', api_key_hash: keyHash,
+    kind: 'user_key', api_key_hash: keyHash, scope: 'mcp',
   });
   assert.equal(JSON.parse(redis.store.get(`oauth:refresh:${next.refresh_token}`)).family_id, refresh.family_id);
 });
@@ -606,6 +606,7 @@ describe('U6 tokenHandler — authorization_code (Pro)', () => {
       kind: 'pro',
       userId: USER_ID,
       mcpTokenId: MCP_TOKEN_ID,
+      scope: 'mcp_pro',
     });
 
     // Refresh record carries client_id, userId, mcpTokenId, scope, family_id.
@@ -799,7 +800,7 @@ describe('U6 tokenHandler — refresh_token (Pro)', () => {
 
     // New access record is Pro object-shape.
     const access = JSON.parse(redis.store.get('oauth:token:uuid_0201'));
-    assert.deepEqual(access, { kind: 'pro', userId: USER_ID, mcpTokenId: MCP_TOKEN_ID });
+    assert.deepEqual(access, { kind: 'pro', userId: USER_ID, mcpTokenId: MCP_TOKEN_ID, scope: 'mcp_pro' });
 
     // New refresh record preserves family_id (load-bearing for theft-revoke).
     const refresh = JSON.parse(redis.store.get('oauth:refresh:uuid_0202'));
@@ -2111,7 +2112,7 @@ describe('resolveBearerToContext (U6 resolver)', () => {
     }
   });
 
-  it('returns kind:"pro" for object shape with valid userId + mcpTokenId', async () => {
+  it('returns kind:"pro" with default mcp_pro scope for legacy object shape without scope', async () => {
     const restore = withRedisGet(
       JSON.stringify({ kind: 'pro', userId: USER_ID, mcpTokenId: MCP_TOKEN_ID }),
     );
@@ -2121,6 +2122,24 @@ describe('resolveBearerToContext (U6 resolver)', () => {
         kind: 'pro',
         userId: USER_ID,
         mcpTokenId: MCP_TOKEN_ID,
+        scope: 'mcp_pro',
+      });
+    } finally {
+      restore();
+    }
+  });
+
+  it('preserves explicit mcp:write scope for kind:"pro" token records', async () => {
+    const restore = withRedisGet(
+      JSON.stringify({ kind: 'pro', userId: USER_ID, mcpTokenId: MCP_TOKEN_ID, scope: 'mcp_pro mcp:write' }),
+    );
+    try {
+      const ctx = await resolveBearerToContext('uuid-x');
+      assert.deepEqual(ctx, {
+        kind: 'pro',
+        userId: USER_ID,
+        mcpTokenId: MCP_TOKEN_ID,
+        scope: 'mcp_pro mcp:write',
       });
     } finally {
       restore();
@@ -2309,6 +2328,7 @@ describe('U6 round-trip — tokenHandler → resolveBearerToContext', () => {
         kind: 'pro',
         userId: USER_ID,
         mcpTokenId: MCP_TOKEN_ID,
+        scope: 'mcp_pro',
       });
       const familyId = JSON.parse(redis.store.get(`oauth:tokenfam:${accessUuid}`));
       redis.store.set(`oauth:famrev:${familyId}`, '1');
@@ -2801,7 +2821,7 @@ describe('Vercel Connect public client, end to end', () => {
         state: 'vercel_state',
       }).toString();
       const consentPage = await authorizeHandler(new Request(authorizeUrl, { headers: { host } }));
-      assert.equal(consentPage.status, 200, 'consent page renders for the Vercel Connect callback');
+      assert.equal(consentPage.status, 302, 'authorize hands the Vercel Connect callback to the grant page');
       const cookie = (consentPage.headers.get('Set-Cookie') ?? '').split(';')[0];
       const nonceKey = [...redis.store.keys()].find((k) => k.startsWith('oauth:nonce:'));
       assert.ok(nonceKey, 'GET stores the nonce');

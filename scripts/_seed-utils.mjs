@@ -261,8 +261,8 @@ export const SHARED_FX_FALLBACKS = {
   HUF: 0.0028, RON: 0.2200, PHP: 0.0173, VND: 0.000040, MYR: 0.2250,
   PKR: 0.0036, ILS: 0.2750, ARS: 0.00084, COP: 0.000240, CLP: 0.00108,
   UAH: 0.0240, NGN: 0.00062, KES: 0.0077,
-  // Fuel-price countries (#10051); XOF is pegged at 655.957 per EUR.
-  ZMW: 0.0495, GHS: 0.0860, XOF: 0.00165, UYU: 0.0249,
+  // Fuel-price countries (#10051, #11559); XOF is pegged at 655.957 per EUR.
+  ZMW: 0.0495, GHS: 0.0860, XOF: 0.00165, UYU: 0.0249, PEN: 0.2670,
   AED: 0.2723, SAR: 0.2666, QAR: 0.2747, KWD: 3.2520,
   BHD: 2.6525, OMR: 2.5974, JOD: 1.4104, EGP: 0.0192, LBP: 0.0000112,
 };
@@ -767,16 +767,29 @@ export function freshnessMetaDiagnosticsPatch(existingMeta) {
 }
 
 /**
+ * Strict read of the current seed-meta value for a domain/resource.
+ * Returns the bare meta object, or null ONLY when the key is confirmed absent.
+ * Throws on Redis/network errors or malformed payloads so callers can avoid
+ * granting first-failure grace when history could not be read.
+ */
+export async function readExistingSeedMetaStrict(domain, resource) {
+  const { url, token } = getRedisCredentials();
+  const metaKey = `seed-meta:${domain}:${resource}`;
+  const value = await redisGet(url, token, metaKey, { strict: true });
+  if (value === null || value === undefined) return null;
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error(`${metaKey} is not an object`);
+  }
+  return value;
+}
+
+/**
  * Best-effort read of the current seed-meta value for a domain/resource.
  * Returns the bare meta object, or null when missing / unreadable. Never throws.
  */
 export async function readExistingSeedMeta(domain, resource) {
   try {
-    const { url, token } = getRedisCredentials();
-    const metaKey = `seed-meta:${domain}:${resource}`;
-    const value = await redisGet(url, token, metaKey);
-    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
-    return value;
+    return await readExistingSeedMetaStrict(domain, resource);
   } catch {
     return null;
   }
@@ -1006,14 +1019,12 @@ async function readSeedMetaAgeMin(metaKey) {
 export const PUBLISH_BLOCKED_EXIT_CODE = 76;
 
 // Cap upstream Retry-After hints so a stuck/abusive header can't park the
-// bundle past its section timeoutMs. Mirrors _yahoo-fetch.mjs convention.
-const MAX_RETRY_AFTER_MS = 60_000;
+// bundle past its section timeoutMs.
+export const MAX_RETRY_AFTER_MS = 60_000;
 
 /**
  * Parse `Retry-After` header value (seconds OR HTTP-date). Returns null
  * when missing/unparseable so callers can fall back to default backoff.
- * Duplicates exist in _yahoo-fetch / _gdelt-fetch / _open-meteo-archive —
- * those predate this helper; consolidating them is a separate refactor.
  */
 export function parseRetryAfterMs(value) {
   const parsed = parseRetryAfterUncappedMs(value);
@@ -1039,6 +1050,12 @@ function parseRetryAfterUncappedMs(value) {
   const retryAt = Date.parse(value);
   if (Number.isFinite(retryAt)) return Math.max(retryAt - Date.now(), 1000);
   return null;
+}
+
+/** True when a `Retry-After` hint asks for longer than `MAX_RETRY_AFTER_MS`. */
+export function retryAfterExceedsCap(value) {
+  const retryAfterMs = parseRetryAfterUncappedMs(value);
+  return retryAfterMs != null && retryAfterMs > MAX_RETRY_AFTER_MS;
 }
 
 export async function withRetry(fn, maxRetries = 3, delayMs = 1000) {
@@ -1238,7 +1255,7 @@ export function shouldEnvelopeKey(key) {
 
 export async function writeExtraKey(key, data, ttl, envelopeMeta, options = {}) {
   const { url, token } = getRedisCredentials();
-  const payload = serializeExtraKeyValue(key, data, envelopeMeta);
+  const payload = serializeExtraKeyValue(key, data, envelopeMeta, options);
   // options.lockFence (runSeed only): write only while the run still holds
   // its seed lock (SM-122).
   const lockFence = options?.lockFence;
@@ -1259,14 +1276,21 @@ export async function writeExtraKey(key, data, ttl, envelopeMeta, options = {}) 
 }
 
 /** Serialize an extra key exactly as it is persisted to Redis. */
-export function serializeExtraKeyValue(key, data, envelopeMeta) {
+export function serializeExtraKeyValue(key, data, envelopeMeta, options = {}) {
   const value = envelopeMeta && shouldEnvelopeKey(key) ? buildEnvelope({ ...envelopeMeta, data }) : data;
-  return JSON.stringify(value);
+  const json = JSON.stringify(value);
+  if (options?.compressPayload) {
+    if (Buffer.byteLength(json, 'utf8') > MAX_DECODED_PAYLOAD_BYTES) {
+      throw new Error(`Extra key ${key} payload too large: ${(Buffer.byteLength(json, 'utf8') / 1024 / 1024).toFixed(1)}MB decoded > ${MAX_DECODED_PAYLOAD_BYTES / 1024 / 1024}MB decode limit`);
+    }
+    return encodeGzipPayload(json);
+  }
+  return json;
 }
 
 /** Return the UTF-8 size of an extra-key value as Redis receives it. */
-export function extraKeyPayloadBytes(key, data, envelopeMeta) {
-  return Buffer.byteLength(serializeExtraKeyValue(key, data, envelopeMeta), 'utf8');
+export function extraKeyPayloadBytes(key, data, envelopeMeta, options = {}) {
+  return Buffer.byteLength(serializeExtraKeyValue(key, data, envelopeMeta, options), 'utf8');
 }
 
 /**
@@ -1368,11 +1392,11 @@ export async function writeSeedMeta(dataKey, recordCount, metaKeyOverride, metaT
   return true;
 }
 
-export async function writeExtraKeyWithMeta(key, data, ttl, recordCount, metaKeyOverride, metaTtlSeconds, coverage, extra) {
+export async function writeExtraKeyWithMeta(key, data, ttl, recordCount, metaKeyOverride, metaTtlSeconds, coverage, extra, options = {}) {
   // Resolve (and reject) the meta key BEFORE the data write: a colliding pair
   // must fail the run with the previous value intact, not after erasing it.
   const metaKey = resolveSeedMetaKey(key, metaKeyOverride);
-  await writeExtraKey(key, data, ttl);
+  await writeExtraKey(key, data, ttl, undefined, options);
   // The data TTL is right here, so the meta never has to be the shorter of the
   // two. seed-economy's four EIA weekly keys (21d data, 14d health budget) rode
   // the bare 7d default and went silent-OK for the 14 days in between.
@@ -1792,7 +1816,9 @@ async function fredDirectFetchJson(url) {
     } catch (error) {
       lastError = error;
       if (attempt < FRED_DIRECT_ATTEMPTS && isRetriableFredStatus(error?.status)) {
-        await new Promise((resolve) => setTimeout(resolve, 350 * attempt + Math.random() * 250));
+        if (!(process.env.NODE_TEST_CONTEXT && process.env.WM_SEED_RETRY_DELAY_MS === '0')) {
+          await new Promise((resolve) => setTimeout(resolve, 350 * attempt + Math.random() * 250));
+        }
         continue;
       }
       if (isRetriableFredStatus(error?.status) || error?.status === 429) markPreservableFetchFailure(error);
@@ -1839,7 +1865,9 @@ export async function fredFetchJson(url, proxyAuth) {
         // one attempt because the transient predicate matches no 4xx.
         const rotatable = isTransientProxyError(proxyErr.message) || isExitRefusalError(proxyErr);
         if (attempt < 3 && rotatable) {
-          await new Promise((r) => setTimeout(r, 400 * attempt + Math.random() * 300));
+          if (!(process.env.NODE_TEST_CONTEXT && process.env.WM_SEED_RETRY_DELAY_MS === '0')) {
+            await new Promise((r) => setTimeout(r, 400 * attempt + Math.random() * 300));
+          }
           continue;
         }
         break;
@@ -2288,14 +2316,17 @@ export async function fetchYahooFxRatesWithProvenance(fxSymbols, fallbacks = {})
     if (currency === 'USD') { rates['USD'] = 1.0; continue; }
     let price = null;
     try {
-      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}`;
+      const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?range=5d&interval=1d`;
       const resp = await fetch(url, {
         headers: { 'User-Agent': CHROME_UA },
         signal: AbortSignal.timeout(8_000),
       });
       if (resp.ok) {
         const data = await resp.json();
-        price = data?.chart?.result?.[0]?.meta?.regularMarketPrice;
+        // meta.regularMarketPrice is rounded to priceHint decimals (IDR 0.0001,
+        // VND 0), so convert with the latest close, which keeps full precision.
+        const closes = data?.chart?.result?.[0]?.indicators?.quote?.[0]?.close;
+        price = Array.isArray(closes) ? closes.findLast(isFinitePositiveRate) : null;
       }
     } catch {}
     if (isFinitePositiveRate(price)) {
@@ -3266,13 +3297,20 @@ export async function runSeed(domain, resource, canonicalKey, fetchFn, opts = {}
       let validationSkipResult = null;
       let validationSkipMetaRead = false;
       let validationSkipExistingMeta = null;
+      let validationSkipExistingMetaReadFailed = false;
       if (!strictFailure && afterValidationSkip) {
-        validationSkipExistingMeta = await readExistingSeedMeta(domain, resource);
+        try {
+          validationSkipExistingMeta = await readExistingSeedMetaStrict(domain, resource);
+        } catch {
+          validationSkipExistingMeta = null;
+          validationSkipExistingMetaReadFailed = true;
+        }
         validationSkipMetaRead = true;
         assertLockStillHeld();
         validationSkipResult = await afterValidationSkip(data, {
           ...validationSkipContext,
           existingSeedMeta: validationSkipExistingMeta,
+          existingSeedMetaReadFailed: validationSkipExistingMetaReadFailed,
         });
       }
       if (strictFailure) {

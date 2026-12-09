@@ -38,7 +38,7 @@ test('UMAMI_DOMAINS covers the canonical www host', () => {
 
 test('funnel events exist in the typed catalog', () => {
   const src = read('src/services/analytics.ts');
-  for (const ev of ['checkout-start', 'checkout-success', 'checkout-failed', 'api-action', 'agent-connect']) {
+  for (const ev of ['checkout-start', 'checkout-success', 'checkout-failed', 'checkout-unavailable', 'api-action', 'agent-connect']) {
     assert.ok(src.includes(`'${ev}': true`), `event '${ev}' missing from EVENTS catalog`);
   }
 });
@@ -96,6 +96,10 @@ test('dashboard checkout entry fires checkout-start', () => {
     src,
     /const checkoutContext = trackCheckoutStart\(\s*productId,\s*Boolean\(user\),/,
     'startCheckout no longer fires trackCheckoutStart or preserves its checkout context',
+  );
+  assert.ok(
+    src.includes('trackCheckoutUnavailable('),
+    'dashboard checkout error paths no longer emit checkout-unavailable',
   );
 });
 
@@ -223,7 +227,7 @@ test('checkout-start product ids are bucketed on both surfaces (round-4 F2)', ()
 
 test('/pro checkout auth-step events are emitted with a bucketed productId', () => {
   const pro = read('pro-test/src/services/checkout.ts');
-  for (const event of ['checkout-auth-shown', 'checkout-auth-dismissed']) {
+  for (const event of ['checkout-chooser-shown', 'checkout-auth-choice', 'checkout-auth-shown', 'checkout-auth-dismissed', 'checkout-auth-open-failed']) {
     const emissions = pro.match(new RegExp(`trackFunnelEvent\\(\\s*'${event}'[\\s\\S]{0,300}?\\}\\s*\\)`, 'g')) ?? [];
     assert.equal(emissions.length, 1, `expected one /pro ${event} emission`);
     assert.ok(emissions[0].includes('bucketProductIdForAnalytics(productId)'),

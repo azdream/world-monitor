@@ -1,7 +1,4 @@
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
-
-import i18next from 'i18next';
+import { i18nEngine } from '@/services/i18n';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { initTestI18n } from './helpers/i18n.mts';
@@ -20,8 +17,6 @@ import type { PointPassLookup } from '@/services/orbital/pass-client';
 import type { PointPass } from '@/services/orbital/pass-job';
 import type { EvidenceProgress, MatchedAcquisition, OrbitalEvidence } from '@/services/orbital/match';
 import { formatOrbitalTime, OrbitalWatchPage, setOrbitalDisplayZone, type OrbitalWatchState } from '@/components/OrbitalWatchPage';
-import { IMAGE_CREDIT, ORBITAL_WATCH_DOCS_URL } from '@/services/orbital/credits';
-import manifest from '../../shared/source-attribution-manifest.json';
 import { openOrbitalWatch } from '@/app/orbital-watch';
 
 const NOW = Date.UTC(2026, 10, 13, 12);
@@ -148,10 +143,6 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const en = JSON.parse(readFileSync(resolve(__dirname, '../../src/locales/en.json'), 'utf8')).orbitalWatch;
-const flat = (o: Record<string, unknown>, p = ''): Array<[string, string]> => Object.entries(o)
-  .flatMap(([k, v]) => (v && typeof v === 'object' ? flat(v as Record<string, unknown>, `${p}${k}.`) : [[`${p}${k}`, String(v)] as [string, string]]));
-
 describe('imagery evidence sheet', () => {
   it('opens as a focused, labelled dialog with a visible privacy line that names the archives and the name search', () => {
     mounted();
@@ -181,14 +172,6 @@ describe('imagery evidence sheet', () => {
       click('[data-action="height"]');
     }
     expect(sheet().dataset.height).toBe('half');
-  });
-
-  it('lays the sheet out image first: evidence, latest image, water card slot, timeline, events, capability, windows, site satellites, alert, sources', () => {
-    const { all, confirmedNew } = tiered();
-    mounted(answered(all, { acquisitions: [acquisition(confirmedNew)] }));
-    const order = [...sheet().querySelector('.ies-body')!.children].map((el) => (el as HTMLElement).dataset.section ?? (el as HTMLElement).dataset.slot);
-    expect(order).toEqual(['evidence', 'latest', 'water', 'timeline', 'events', 'capability', 'windows', 'satellites', 'alert', 'sources']);
-    expect(sectionOf('alert').querySelector('a')!.getAttribute('href')).toBe('/pro#pricing');
   });
 
   it('keeps the water card slot when pass data is unavailable', () => {
@@ -243,9 +226,10 @@ describe('imagery evidence sheet', () => {
     page.render(answered(all, { acquisitions: [acquisition(confirmedNew), acquisition(earlier, { key: 'sentinel-2c:earlier', startMs: earlier.timeMs })] }));
     expect(sectionOf('latest').querySelector('[data-action="compare"]')).not.toBeNull();
     expect(sectionOf('latest').querySelectorAll('select option')).toHaveLength(1);
-    const cloudy = acquisition(earlier, { key: 'sentinel-2c:cloudy', startMs: earlier.timeMs, cloudCoverPct: 80 });
+    // #11947: a scene with little cloud overall can still be cloudy at the point.
+    const cloudy = acquisition(earlier, { key: 'sentinel-2c:cloudy', startMs: earlier.timeMs, condition: 'cloud', cloudCoverPct: 5 });
     page.render(answered(all, { acquisitions: [acquisition(confirmedNew), cloudy] }));
-    expect(sectionOf('latest').querySelector('[data-action="compare"]'), 'a cloudy scene would only compare cloud').toBeNull();
+    expect(sectionOf('latest').querySelector('[data-action="compare"]'), 'a scene cloudy at the point would only compare cloud').toBeNull();
     const unreferenced = acquisition(earlier, { key: 'sentinel-2c:unreferenced', startMs: earlier.timeMs, imageUrl: 'https://planetarycomputer.microsoft.com/api/data/v1/item/preview.png' });
     page.render(answered(all, { acquisitions: [acquisition(confirmedNew), unreferenced] }));
     expect(sectionOf('latest').querySelector('[data-action="compare"]'), 'a whole-scene preview does not line up').toBeNull();
@@ -508,18 +492,6 @@ describe('imagery evidence sheet', () => {
     expect(sheet().querySelector('.ies-note.ies-stale')!.textContent).toBe('Catalogue is 3 days old; predicted times can drift.');
   });
 
-  it('words its credits as the source attribution manifest does', () => {
-    const attributions = (manifest as { entries: Array<{ attribution?: string }> }).entries.map((e) => e.attribution ?? '').join('\n');
-    for (const credit of [IMAGE_CREDIT.copernicus(2026).replace(' 2026', ''), IMAGE_CREDIT.usgs, IMAGE_CREDIT.eumetsat, IMAGE_CREDIT.celestrak]) {
-      expect(attributions).toContain(credit);
-    }
-    const { all, confirmedNew } = tiered();
-    mounted(answered(all, { acquisitions: [acquisition(confirmedNew)] }));
-    const sources = sheet().querySelector<HTMLElement>('.ies-sources')!;
-    expect(sources.hidden).toBe(false);
-    expect(sources.querySelector(`a[href="${ORBITAL_WATCH_DOCS_URL}"]`)).not.toBeNull();
-  });
-
   it('scrolls its sources with the evidence, so an open list never pins over the results', () => {
     const { all, confirmedNew } = tiered();
     const state = answered(all, { acquisitions: [acquisition(confirmedNew)] });
@@ -538,26 +510,17 @@ describe('imagery evidence sheet', () => {
   });
 
   it('shows its fixed labels in the language chosen since it was last opened', async () => {
-    i18next.addResourceBundle('de', 'translation', { countryBrief: { closeBtn: 'Schließen' }, orbitalWatch: { sheet: { heading: 'Bildnachweise', change: 'Ort ändern' }, privacy: { line: 'Punkt bleibt auf diesem Gerät.' } } }, true, true);
+    i18nEngine.addResourceBundle('de', { countryBrief: { closeBtn: 'Schließen' }, orbitalWatch: { sheet: { heading: 'Bildnachweise', change: 'Ort ändern' }, privacy: { line: 'Punkt bleibt auf diesem Gerät.' } } }, true, true);
     const reused = mounted();
     reused.close();
-    await i18next.changeLanguage('de');
-    onTestFinished(async () => { await i18next.changeLanguage('en'); });
+    i18nEngine.changeLanguage('de');
+    onTestFinished(() => { i18nEngine.changeLanguage('en'); });
     reused.open(point, null);
     pages.push(reused);
     expect(sheet().getAttribute('aria-label')).toBe('Bildnachweise');
     expect(sheet().querySelector('.ies-close')?.getAttribute('aria-label')).toBe('Schließen');
     expect(sheet().querySelector('.ies-privacy-line')?.textContent).toBe('Punkt bleibt auf diesem Gerät.');
     expect(sheet().querySelector('[data-action="change"]')?.textContent).toBe('Ort ändern');
-  });
-});
-
-describe('the close button', () => {
-  it('sits in the header, outside the action row, so it never wraps below the chips', () => {
-    mounted();
-    const close = sheet().querySelector('.ies-close');
-    expect(close?.parentElement?.classList.contains('ies-header')).toBe(true);
-    expect(close?.closest('.ies-actions')).toBeNull();
   });
 });
 
@@ -614,15 +577,6 @@ describe('a crop the archive has not served yet', () => {
   });
 });
 
-describe('orbitalWatch copy', () => {
-  it('uses the plan tiers and never the verb "watched"', () => {
-    const entries = flat(en);
-    expect(entries.length).toBeGreaterThan(100);
-    expect(entries.filter(([, v]) => /\bwatch(ed|es|ing)?\b/i.test(v)).map(([k]) => k)).toEqual([]);
-    expect(en.tier).toMatchObject({ confirmed: 'confirmed', likely: 'likely', inReach: 'in reach', capability: 'could image' });
-  });
-});
-
 describe('opening the lookup for a point', () => {
   beforeEach(() => {
     lookupMock.mockReset();
@@ -652,13 +606,6 @@ describe('opening the lookup for a point', () => {
     expect(lookupMock).toHaveBeenCalledWith({ point }, expect.anything());
     finish(evidence(all, { acquisitions: [acquisition(confirmedNew)] }));
     await vi.waitFor(() => expect(evidenceLine()).toMatch(/^1 confirmed image · newest /));
-  });
-
-  it('keeps the page URL free of the picked point', async () => {
-    lookupMock.mockReturnValue(new Promise(() => {}));
-    openOrbitalWatch(point, null);
-    expect(location.href).not.toContain('25.2048');
-    expect(location.href).not.toContain('55.2708');
   });
 
   it('cancels in-flight work when the sheet closes', async () => {

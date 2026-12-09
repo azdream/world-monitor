@@ -1,4 +1,4 @@
-import { consumeSubRequestAdmission } from './_shared/sub-request-admission';
+import { bindAdmittedCallerIpKey, consumeSubRequestAdmission } from './_shared/sub-request-admission';
 import { bindCountryHistoryAccess, countryHistoryDays } from './_shared/country-history-access';
 import { hasCurrentEntitlementCoverage } from './_shared/entitlement-coverage';
 /**
@@ -30,12 +30,15 @@ import {
   checkFailClosedScopedIpRateLimit,
   formatTrustedRateLimitPrincipal,
   hasEndpointRatePolicy,
+  isGlobalRateLimitDenialKnown,
   RATE_LIMIT_DEGRADED_HEADERS,
   TRUSTED_RATE_LIMIT_PRINCIPAL_HEADER,
+  type RateLimitOptions,
 } from './_shared/rate-limit';
 import {
   drainResponseHeaders,
   drainRetryableResponse,
+  drainLlmProviderAccepted,
   drainSuccessStatusOverride,
   drainUnservedLlmResponse,
 } from './_shared/response-headers';
@@ -62,7 +65,7 @@ import {
   type CachedEntitlements,
 } from './_shared/entitlement-check';
 import { EMBED_KEY_RPC_PATHS } from '../shared/embed-panels';
-import { hasEmbedAccess } from '../shared/embed-access';
+import { EMBED_PARENT_ORIGIN_HEADER, hasEmbedAccess, isEmbedOriginAllowed } from '../shared/embed-access';
 import { checkProMcpAccess } from './_shared/pro-mcp-gate';
 import { resolveClerkSession, sessionVerificationUnavailableResponse } from './_shared/auth-session';
 import {
@@ -344,6 +347,7 @@ const RPC_CACHE_TIER: Record<string, CacheTier> = {
   '/api/supply-chain/v1/list-fuel-shortages': 'medium',
   '/api/supply-chain/v1/get-fuel-shortage-detail': 'medium',
   '/api/supply-chain/v1/list-energy-disruptions': 'medium',
+  '/api/supply-chain/v1/get-hormuz-monitor': 'fast',
   '/api/economic/v1/get-fred-series': 'static',
   '/api/economic/v1/get-bls-series': 'daily',
   '/api/economic/v1/get-energy-prices': 'static',
@@ -554,7 +558,8 @@ const RPC_CACHE_TIER: Record<string, CacheTier> = {
   '/api/health/v1/list-air-quality-alerts': 'fast',
   '/api/intelligence/v1/get-social-velocity': 'fast',
   '/api/intelligence/v1/get-country-energy-profile': 'slow',
-  '/api/intelligence/v1/compute-energy-shock': 'fast',
+  // Premium-gated; the gateway serves it as 'slow-browser' regardless.
+  '/api/intelligence/v1/compute-energy-shock': 'slow-browser',
   '/api/intelligence/v1/get-country-port-activity': 'slow',
   // NOTE: get-regional-snapshot is premium-gated via PREMIUM_RPC_PATHS; the
   // gateway short-circuits to 'slow-browser' before consulting this map. The
@@ -598,6 +603,12 @@ const RPC_CACHE_TIER: Record<string, CacheTier> = {
   '/api/company-monitoring/v1/list-company-event-changes': 'no-store',
   '/api/company-monitoring/v1/list-company-event-impacts': 'no-store',
   '/api/company-monitoring/v1/list-monitored-companies': 'no-store',
+
+  '/api/investigations/v1/list-investigations': 'fast',
+  '/api/investigations/v1/get-investigation': 'fast',
+  '/api/investigations/v1/list-zero-day-sensors': 'fast',
+  '/api/investigations/v1/get-sensor-health': 'fast',
+  '/api/investigations/v1/get-investigation-user-state': 'no-store',
 };
 
 import { PREMIUM_RPC_PATHS } from '../src/shared/premium-paths';
@@ -623,6 +634,10 @@ import { PREMIUM_RPC_PATHS } from '../src/shared/premium-paths';
  */
 export const ACCOUNT_PRIVATE_RPC_PATHS = new Set<string>([
   '/api/news/v1/list-sent-alerts',
+  '/api/investigations/v1/subscribe-investigation-tripwire',
+  '/api/investigations/v1/vote-investigation',
+  '/api/investigations/v1/pin-investigation',
+  '/api/investigations/v1/get-investigation-user-state',
 ]);
 const ACCOUNT_PRIVATE_SESSION_ERROR = 'Sign in to read account data; an API key cannot select the account';
 
@@ -646,7 +661,8 @@ export const PUBLIC_NO_AUTH_RPC_PATHS = new Set<string>([
   // #9093 "Report an error": readers report without an account by design. The
   // gates are the handler's honeypot and validation, a fail-closed per-IP
   // endpoint limit (server/_shared/rate-limit.ts), and a bounded review queue
-  // that refuses rather than evicts. Reports are never applied automatically.
+  // that refuses rather than evicts, with a per-network share cap so one /48
+  // or /24 cannot fill it. Reports are never applied automatically.
   '/api/news/v1/submit-error-report',
   // #8721 agent feedback: agents without a key are the reporters we most want
   // (threat model Decision 1), so REST callers are always anonymous. Gates:
@@ -673,6 +689,15 @@ export const PUBLIC_NO_AUTH_RPC_PATHS = new Set<string>([
   // RSS caches the digest already writes (no publisher fetch). Free like
   // /verify; bounded by a per-IP limit and the 'fast' CDN tier.
   '/api/news/v1/search-claim-headlines',
+  // #11763 /verify physical verification: public like /verify alongside
+  // search-claim-headlines and search-fact-checks; bounded by fail-closed
+  // per-IP rate limits, per-sensor timeouts, and no-store when degraded.
+  '/api/news/v1/verify-claim-physical',
+  // Living investigations read-only public index, detail, and sanitized sensor telemetry.
+  '/api/investigations/v1/list-investigations',
+  '/api/investigations/v1/get-investigation',
+  '/api/investigations/v1/list-zero-day-sensors',
+  '/api/investigations/v1/get-sensor-health',
 ]);
 
 // Cacheable, non-premium RPC endpoints the Railway relay periodically warm-pings
@@ -1119,6 +1144,11 @@ const MARKDOWN_TWIN_CALLER_HEADERS = [
 export function hasCredentialBearingHeader(request: Request): boolean {
   return CREDENTIAL_BEARING_HEADERS.some((header) => Boolean(request.headers.get(header)));
 }
+
+// Only handlers with bounded Redis cache reads, no upstream fetches or side effects.
+const GLOBAL_RATE_LIMIT_OVERLAP_PATHS = new Set([
+  '/api/news/v1/list-source-items',
+]);
 
 function stripTrailingSlashes(value: string): string {
   let end = value.length;
@@ -1872,6 +1902,21 @@ export function createDomainGateway(
       const { validateEmbedKey } = await import('./_shared/embed-key');
       try {
         const embedKeyResult = await validateEmbedKey(wmKey);
+        if (
+          embedKeyResult &&
+          !isEmbedOriginAllowed(
+            embedKeyResult.allowedOrigins,
+            request.headers.get(EMBED_PARENT_ORIGIN_HEADER)?.trim() || null,
+          )
+        ) {
+          // Terminal, like the session and entitlement endpoints: the key is
+          // real but this embedding site is not one its owner declared.
+          emitRequest(403, 'auth_403', null);
+          return new Response(JSON.stringify({ error: 'origin_not_allowed' }), {
+            status: 403,
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store', ...corsHeaders },
+          });
+        }
         if (embedKeyResult) {
           const embedEntitlement = await getEntitlements(embedKeyResult.userId);
           const embedCovered = hasEmbedAccess(embedEntitlement, Date.now());
@@ -2356,7 +2401,7 @@ export function createDomainGateway(
     const subRequestAdmission = await consumeSubRequestAdmission(request, rateLimitPrincipalUserId
       ? formatTrustedRateLimitPrincipal(rateLimitPrincipalUserId, isUserApiKey ? 'api_key' : 'session')
       : null);
-    if (subRequestAdmission === 'unavailable') {
+    if (subRequestAdmission.status === 'unavailable') {
       const response = new Response(JSON.stringify({ error: 'Rate-limit service temporarily unavailable' }), {
         status: 503,
         headers: {
@@ -2369,10 +2414,15 @@ export function createDomainGateway(
       emitRequest(503, 'rate_limit_degraded', null);
       return response;
     }
-    const isServerSubRequest = subRequestAdmission === 'admitted';
-    // Google searches need their tighter upstream budget even after MCP admission.
-    if (!isServerSubRequest && internalMcpVerified && (pathname === '/api/aviation/v1/search-google-flights'
-      || pathname === '/api/aviation/v1/search-google-dates')) {
+    const isServerSubRequest = subRequestAdmission.status === 'admitted';
+    // Google searches and Living Investigations write RPCs keep their tighter
+    // per-endpoint budget even after verified MCP admission.
+    const enforceMcpEndpointLimit = pathname === '/api/aviation/v1/search-google-flights'
+      || pathname === '/api/aviation/v1/search-google-dates'
+      || pathname === '/api/investigations/v1/subscribe-investigation-tripwire'
+      || pathname === '/api/investigations/v1/pin-investigation'
+      || pathname === '/api/investigations/v1/vote-investigation';
+    if (!isServerSubRequest && internalMcpVerified && enforceMcpEndpointLimit) {
       const endpointRlResponse = await checkEndpointRateLimit(request, pathname, corsHeaders, {
         principalUserId: request.headers.get(TRUSTED_USER_ID_HEADER)!,
         principalScope: 'session',
@@ -2402,6 +2452,8 @@ export function createDomainGateway(
     // If dispatch throws later (e.g. a handler response body that fails to
     // stream), the outer wrapper releases the charge.
     pendingDailyMeterReleases.set(originalRequest, releaseDailyMeter);
+
+    let pendingGlobalRateLimit: Promise<Response | null> | null = null;
 
     // Internal-MCP verified requests skip the remaining gateway layer: the MCP edge
     // already enforced 50/day + 60/min per userId in api/mcp.ts. A second
@@ -2648,12 +2700,24 @@ export function createDomainGateway(
         // so without this a customer's own scraper drains the 600/min budget
         // and their dashboard 429s. In production on 2026-09-11 that was 598
         // scraper successes against 2 for the same person's browser.
-        const rateLimitResponse = rateLimitPrincipalUserId
-          ? await checkRateLimit(request, corsHeaders, {
+        const rateLimitOptions: RateLimitOptions = rateLimitPrincipalUserId
+          ? {
               principalUserId: rateLimitPrincipalUserId,
               principalScope: isUserApiKey ? 'api_key' : 'session',
-            })
-          : await checkRateLimit(request, corsHeaders);
+            }
+          : {};
+        // Read before checkRateLimit, which may record a new denial.
+        const denialKnown = isGlobalRateLimitDenialKnown(request, rateLimitOptions);
+        const rateLimitCheck = checkRateLimit(request, corsHeaders, rateLimitOptions);
+        // All remaining pre-handler gates must be inactive before speculating.
+        // A caller already denied in this window waits, so its handler never
+        // runs: repeat 429s cost no handler Redis reads.
+        if (GLOBAL_RATE_LIMIT_OVERLAP_PATHS.has(pathname) && request.method === 'GET' && !denialKnown
+          && !pendingPostToGetCompatError && !requiresDirectLlmQuota && !hasIdempotencyKey && !isCountryHistoryRpc) {
+          pendingGlobalRateLimit = rateLimitCheck;
+          void pendingGlobalRateLimit.catch(() => {});
+        }
+        const rateLimitResponse = pendingGlobalRateLimit ? null : await rateLimitCheck;
         if (rateLimitResponse) {
           await releaseDailyMeter();
           const reason = getRateLimitTelemetryReason(
@@ -2824,6 +2888,9 @@ export function createDomainGateway(
           isUserApiKey ? 'api_key' : 'session',
         )
       : request;
+    if (subRequestAdmission.status === 'admitted' && subRequestAdmission.callerIpKey) {
+      bindAdmittedCallerIpKey(requestForHandler, subRequestAdmission.callerIpKey);
+    }
     if (isCountryHistoryRpc) {
       const userId = sessionUserId ?? usage.sessionUserId;
       const ent = !isEnterpriseAuth && userId ? (userKeyEntitlement ?? quotaEntitlements ?? await getEntitlements(userId)) : null;
@@ -2835,7 +2902,7 @@ export function createDomainGateway(
       bindCountryHistoryAccess(requestForHandler, isEnterpriseAuth ? 365 : countryHistoryDays(ent));
     }
     try {
-      response = await runWithUsageScope(
+      const handlerResult = runWithUsageScope(
         {
           ctx: ctx ?? { waitUntil: () => {} },
           requestId: deriveRequestId(originalRequest),
@@ -2845,6 +2912,18 @@ export function createDomainGateway(
         },
         () => handlerCall(requestForHandler),
       );
+      if (pendingGlobalRateLimit) {
+        // A denied request discards even a rejected handler result.
+        void handlerResult.catch(() => {});
+        const rateLimitResponse = await pendingGlobalRateLimit;
+        if (rateLimitResponse) {
+          await releaseDailyMeter();
+          const reason = getRateLimitTelemetryReason(rateLimitResponse, 'rate_limit_429_global');
+          emitRequest(rateLimitResponse.status, reason, null);
+          return rateLimitResponse;
+        }
+      }
+      response = await handlerResult;
     } catch (err) {
       console.error('[gateway] Unhandled handler error:', err);
       // A crash in our handler is not a served request; do not bill it.
@@ -2886,10 +2965,19 @@ export function createDomainGateway(
     // handler threw (500 above), returned any 4xx/5xx, reported a retryable
     // error inside a 200 envelope, or degraded to an empty LLM result and
     // said so via markUnservedLlmResponse. A delivered answer, cached or
-    // partial, stays charged. Drained unconditionally so a marker set on a
-    // request that carried no reservation cannot leak into a later decision.
+    // partial, stays charged. So does any request whose prompt a provider
+    // accepted (markLlmProviderAccepted): the provider billed it, and
+    // refunding a reply the handler then rejected let a caller replay such
+    // replies past the daily cap. Settling it here also drops the pending
+    // entry, so a body that later fails to stream does not refund it either.
+    // Both markers are drained unconditionally so one set on a request that
+    // carried no reservation cannot leak into a later decision.
     const unservedLlmResponse = drainUnservedLlmResponse(requestForHandler);
-    if (directLlmRollback && (response.status >= 400 || retryableResponse || unservedLlmResponse)) {
+    const llmProviderAccepted = drainLlmProviderAccepted(requestForHandler);
+    if (directLlmRollback && llmProviderAccepted) {
+      directLlmRollback = null;
+      pendingDirectLlmReservations.delete(originalRequest);
+    } else if (directLlmRollback && (response.status >= 400 || retryableResponse || unservedLlmResponse)) {
       await releaseDirectLlmReservation();
     }
     attachRequiredBboxDiagnosticHeaders(mergedHeaders, pathname, requiredBboxDiagnostic);

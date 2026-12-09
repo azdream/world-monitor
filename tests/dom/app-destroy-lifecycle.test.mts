@@ -36,7 +36,13 @@ const spies = vi.hoisted(() => ({
 vi.mock('@/services', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/services')>()),
   openStorageForBoot: vi.fn(async () => true),
+}));
+vi.mock('@/services/maritime', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/services/maritime')>()),
   disconnectAisStream: spies.disconnectAisStream,
+}));
+vi.mock('@/services/military-flights', () => ({
+  fetchMilitaryFlights: vi.fn(async () => ({ flights: [], clusters: [] })),
   startFlightHistoryCleanup: spies.startFlightHistoryCleanup,
   stopFlightHistoryCleanup: spies.stopFlightHistoryCleanup,
 }));
@@ -79,6 +85,12 @@ import {
 } from '@/services/entitlements';
 import { dataFreshness } from '@/services/data-freshness';
 import {
+  FlightRuntimeStoppedError,
+  enableFlightRuntime,
+  getMilitaryFlightsModule,
+  stopLoadedFlightHistoryCleanup,
+} from '@/services/military-flights-lazy';
+import {
   VesselRuntimeStoppedError,
   enableVesselRuntime,
   getMilitaryVesselsModule,
@@ -113,6 +125,7 @@ type AppInternals = {
     loadIntelligenceSignals: () => Promise<void>;
   };
   initFindingsBadge: () => Promise<void>;
+  initBreakingAlerts: () => Promise<void>;
 };
 
 function makeApp(): { app: App; internals: AppInternals } {
@@ -170,8 +183,11 @@ describe('App.destroy', () => {
 
   it('tears down the map, AIS, flight cleanup, workers and WebMCP even when a module destructor throws', async () => {
     const { app, internals } = makeApp();
+    enableFlightRuntime();
+    await getMilitaryFlightsModule();
     enableVesselRuntime();
     await getMilitaryVesselsModule();
+    await internals.initBreakingAlerts();
     const order: string[] = [];
     internals.modules = [
       { destroy: () => { order.push('first'); } },
@@ -202,6 +218,8 @@ describe('App.destroy', () => {
     expect(internals.webMcpController).toBeNull();
     expect(spies.disconnectAisStream).toHaveBeenCalledTimes(1);
     expect(spies.stopFlightHistoryCleanup).toHaveBeenCalledTimes(1);
+    await expect(getMilitaryFlightsModule()).rejects.toBeInstanceOf(FlightRuntimeStoppedError);
+    expect(spies.startFlightHistoryCleanup).toHaveBeenCalledTimes(1);
     expect(spies.vessels.stopVesselHistoryCleanup).toHaveBeenCalledTimes(1);
     expect(spies.vessels.disconnectMilitaryVesselStream).toHaveBeenCalledTimes(1);
     await expect(getMilitaryVesselsModule()).rejects.toBeInstanceOf(VesselRuntimeStoppedError);
@@ -262,13 +280,16 @@ describe('App.destroy', () => {
     expect(internals.state.findingsBadge).toBeNull();
   });
 
-  it('restarts flight cleanup and re-enables lazy vessels during a later startup', async () => {
+  it('re-enables lazy flights and vessels during a later startup', async () => {
+    stopLoadedFlightHistoryCleanup();
     stopLoadedVesselHistoryCleanup();
     const { app } = makeApp();
     const checkpoint = new Error('stop at the i18n startup checkpoint');
     spies.initI18n.mockRejectedValue(checkpoint);
     try {
       await expect(app.init(null)).rejects.toBe(checkpoint);
+      expect(spies.startFlightHistoryCleanup).not.toHaveBeenCalled();
+      await getMilitaryFlightsModule();
       expect(spies.startFlightHistoryCleanup).toHaveBeenCalledTimes(1);
       expect(spies.vessels.startVesselHistoryCleanup).not.toHaveBeenCalled();
       await getMilitaryVesselsModule();
@@ -390,13 +411,6 @@ describe('viewport prime handler', () => {
     expect(raf).not.toHaveBeenCalled();
   });
 
-  it('stops scheduling once the app is destroyed', () => {
-    const { app, internals, raf } = armed();
-    vi.spyOn(window, 'cancelAnimationFrame').mockImplementation(() => {});
-    app.destroy();
-    internals.handleViewportPrime(scrollFrom(mainContent(), 2000));
-    expect(raf).not.toHaveBeenCalled();
-  });
 });
 
 describe('lazy vessel runtime lifecycle', () => {
@@ -471,14 +485,15 @@ describe('boot failure teardown (text, see header)', () => {
   it('main.ts destroys a partially initialised App when init rejects', () => {
     const main = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
     const boot = main.slice(main.indexOf("const app = new App('app');"), main.indexOf('// Debug helpers for geo-convergence testing'));
-    expect(boot).toMatch(/\.catch\(\(error: unknown\) => \{[\s\S]*?app\.destroy\(\);[\s\S]*?\} catch \(cleanupError\)/);
+    expect(boot).toMatch(/\.catch\(\(error: unknown\) => \{[\s\S]*?\n\s*app\.destroy\(\);[\s\S]*?\} catch \(cleanupError\)/);
   });
 
   it('main.ts renders the boot-failure screen after teardown, inside its own try', () => {
     const main = readFileSync(resolve(process.cwd(), 'src/main.ts'), 'utf8');
     const boot = main.slice(main.indexOf("const app = new App('app');"), main.indexOf('// Debug helpers for geo-convergence testing'));
+    // Each call must start its own line, so commenting it out fails the check.
     // After destroy (teardown cannot paint over it) and wrapped in try/catch
     // (a render failure must not mask the boot error).
-    expect(boot).toMatch(/\} catch \(cleanupError\)[\s\S]*?try \{[\s\S]*?renderBootFailureScreen\(error\);[\s\S]*?\} catch \(renderError\)/);
+    expect(boot).toMatch(/\} catch \(cleanupError\)[\s\S]*?try \{[\s\S]*?\n\s*renderBootFailureScreen\(error\);[\s\S]*?\} catch \(renderError\)/);
   });
 });

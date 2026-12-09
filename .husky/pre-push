@@ -51,6 +51,8 @@ fi
 # push stdin first (the gate consumes it), then strip the list git publishes.
 WM_PUSH_STDIN=$(cat || true)
 printf '%s\n' "$WM_PUSH_STDIN" | bash scripts/prepush-identity-gate.sh || exit 1
+printf '%s\n' "$WM_PUSH_STDIN" | bash scripts/prepush-unrelated-history-gate.sh || exit 1
+printf '%s\n' "$WM_PUSH_STDIN" | node scripts/check-sentry-resolve-markers.mjs --push-stdin || exit 1
 for _git_env in $(git rev-parse --local-env-vars 2>/dev/null); do
   unset "$_git_env" 2>/dev/null || true
 done
@@ -77,7 +79,9 @@ export npm_config_cache="${npm_config_cache:-/tmp/worldmonitor-npm-cache}"
 echo "Checking PR status for current branch..."
 BRANCH=$(git branch --show-current)
 if [ -n "$BRANCH" ] && [ "$BRANCH" != "main" ] && [ "$BRANCH" != "master" ]; then
-  PR_INFO=$(gh pr view "$BRANCH" --json state,baseRefName --jq '"\(.state)\t\(.baseRefName)"' 2>&1)
+  # stdout only: gh can print a multi-line hint on stderr, which must not
+  # become PR_STATE or PR_BASE_REF (#12120).
+  PR_INFO=$(gh pr view "$BRANCH" --json state,baseRefName --jq '"\(.state)\t\(.baseRefName)"' 2>/dev/null)
   PR_STATE=$(printf '%s' "$PR_INFO" | cut -f1)
   PR_BASE_REF=$(printf '%s' "$PR_INFO" | cut -f2)
   if [ "$PR_STATE" = "MERGED" ] || [ "$PR_STATE" = "CLOSED" ]; then
@@ -526,12 +530,13 @@ PROTO_INPUTS=(
   shared/desktop-key-access.js
   shared/embed-access.ts
   shared/embed-panels.ts
-  shared/event-triggers.json
-  shared/iso2-to-iso3.json
+  scripts/shared/event-triggers.json
+  scripts/shared/iso2-to-iso3.json
   shared/openapi-filter-param-contracts.json
   shared/source-provenance-declarations.ts
   shared/source-provenance.ts
   shared/telegram-channel-trust.ts
+  shared/telegram-source-tiers.json
   shared/x-account-source-tiers.json
   shared/x-account-trust.ts
   src/shared/premium-paths.ts
@@ -643,6 +648,11 @@ node scripts/check-unicode-safety.mjs || exit 1
 if changed '^(src/|server/|api/|scripts/lint-boundaries\.mjs$)'; then
   echo "Running architectural boundary check..."
   npm run lint:boundaries || exit 1
+fi
+
+if changed '^(src/|server/|api/|scripts/|proto/|scripts/enforce-agent-invariants\.mjs$)'; then
+  echo "Running agent-invariants check..."
+  npm run lint:agent-invariants || exit 1
 fi
 
 if changed '^(src/|scripts/enforce-safe-html\.mjs$)'; then

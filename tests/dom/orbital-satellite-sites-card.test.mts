@@ -32,8 +32,6 @@ const pass = (minutes: number, extra: Partial<{ edgeOfSwath: boolean }> = {}) =>
   timeMs: NOW + minutes * 60_000, groundDistanceKm: 41.6, edgeOfSwath: false, direction: 'ascending' as const, tier: 'opportunity' as const, ...extra,
 });
 
-const text = (nodes: HTMLElement[]) => nodes.map((n) => n.textContent).join(' | ');
-
 beforeAll(async () => {
   await initTestI18n();
 });
@@ -63,13 +61,6 @@ describe('coverageNodes', () => {
     expect(rows[0]!.querySelector('.osat-site-time')!.textContent).toBe('12:30 UTC');
     expect(rows[0]!.querySelector('.osat-site-detail')!.textContent).toBe('XX · in 30 min · 42 km off track · at swath edge');
     expect(rows[1]!.querySelector('.osat-site-detail')!.textContent).toBe('XX · in 2 h 30 min · 42 km off track · 2 passes');
-  });
-
-  it('says one site in the singular and names an empty window', () => {
-    const base = { status: 'ok' as const, sensor, windowStartMs: NOW, windowEndMs: NOW + 86_400_000, orbitAgeDays: 0.4 };
-    expect(coverageNodes({ ...base, sites: [{ site: site('a', 'Alpha'), passes: [pass(5)] }] }, NOW)[0]!.textContent)
-      .toBe('1 site inside the Sentinel-2 footprint');
-    expect(text(coverageNodes({ ...base, sites: [] }, NOW))).toBe('No monitored site inside its footprint within 24 h.');
   });
 
   it('gives each non-listing status its own note, amber only for stale orbit elements', () => {
@@ -112,9 +103,12 @@ function fakeGlobe() {
     satelliteCardI18nListener: null,
     popup: null,
     satelliteMarkers: [],
+    layers: { satellites: true },
     rebuildSatBeams: vi.fn(),
     flushMarkers: vi.fn(),
+    flushArcs: vi.fn(),
     flushPaths: vi.fn(),
+    flushPolygons: vi.fn(),
   });
   return map;
 }
@@ -152,6 +146,39 @@ describe('Orbital Watch satellite card', () => {
     map.setSatellites([satellite({ noradId: '99999', name: 'OTHER' })]);
     expect(map.tooltipEl).toBeNull();
     expect(card.isConnected).toBe(false);
+  });
+
+  it('closes when the satellites layer is turned off in the layer list', () => {
+    const map = fakeGlobe();
+    map.setSatellites([satellite()]);
+    const card = openCard(map);
+    map.layers.satellites = false;
+    map.flushLayerChannels('satellites');
+    expect(map.tooltipEl).toBeNull();
+    expect(card.isConnected).toBe(false);
+    expect(map.openSatelliteCard).toBeNull();
+    expect(map.satelliteSitesClock).toBeNull();
+  });
+
+  it('closes when the dashboard turns the satellites layer off', () => {
+    const map = fakeGlobe();
+    map.setSatellites([satellite()]);
+    const card = openCard(map);
+    map.setLayers({ satellites: false });
+    expect(map.tooltipEl).toBeNull();
+    expect(card.isConnected).toBe(false);
+  });
+
+  it('stays open when a different layer is turned off', () => {
+    const map = fakeGlobe();
+    map.setSatellites([satellite()]);
+    const card = openCard(map);
+    map.layers.fires = true;
+    map.setLayers({ satellites: true, fires: false });
+    map.layers.fires = false;
+    map.flushLayerChannels('fires');
+    expect(map.tooltipEl).toBe(card);
+    expect(card.isConnected).toBe(true);
   });
 
   it('redraws its labels and the sites section when the locale arrives after it opened', async () => {

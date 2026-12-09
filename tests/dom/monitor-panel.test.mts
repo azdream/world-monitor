@@ -114,8 +114,45 @@ describe('monitor keyword matching', () => {
     expect(matchedTitles(['AI中国'], ['Thai中国', 'サミットAI中国'])).toEqual(['サミットAI中国']);
   });
 
+  it('matches whole words where RegExp rejects lookbehind, as Safari before 16.4 does', () => {
+    const NativeRegExp = globalThis.RegExp;
+    globalThis.RegExp = new Proxy(NativeRegExp, {
+      construct(target, args) {
+        const pattern = args[0] instanceof NativeRegExp ? args[0].source : String(args[0]);
+        if (/\(\?<[=!]/.test(pattern)) throw new SyntaxError('Invalid regular expression: invalid group specifier name');
+        return Reflect.construct(target, args);
+      },
+    });
+    try {
+      expect(matchedTitles(['россия'], ['Россия и Украина', 'Белоруссия молчит'])).toEqual(['Россия и Украина']);
+      expect(matchedTitles(['ai'], ['Train strike ends', 'New AI rules', 'Thai AI summit'])).toEqual(['New AI rules', 'Thai AI summit']);
+      expect(matchedTitles(['中国 AI'], ['中国 airline expands', '中国 AI summit'])).toEqual(['中国 AI summit']);
+      expect(matchedTitles(['g7'], ['G7サミットが開幕'])).toEqual(['G7サミットが開幕']);
+    } finally {
+      globalThis.RegExp = NativeRegExp;
+    }
+  });
+
   it('still rejects a keyword that is only part of a longer word', () => {
     expect(matchedTitles(['ai'], ['Train strike ends'])).toEqual([]);
     expect(matchedTitles(['мир'], ['Мирный договор подписан'])).toEqual([]);
+  });
+
+  it('matches keywords that appear only in the article description', () => {
+    const panel = createPanel([{ id: 'watch', keywords: ['hormuz'], color: '#ff0000' }]);
+    document.body.append(panel.getElement());
+    panel.notifyConnected();
+    panel.renderResults([
+      {
+        source: 'Test Wire', title: 'Tanker traffic slows', link: 'https://example.com/0', pubDate: new Date(), isAlert: false,
+        snippet: 'Insurers raise war-risk premiums for ships crossing the Strait of Hormuz.',
+      },
+      {
+        source: 'Test Wire', title: 'Port strike ends', link: 'https://example.com/1', pubDate: new Date(), isAlert: false,
+        snippet: 'Dock workers return after a two-day walkout.',
+      },
+    ]);
+    const titles = Array.from(panel.getElement().querySelectorAll('#monitorsResults .item-title'), item => item.textContent ?? '');
+    expect(titles).toEqual(['Tanker traffic slows']);
   });
 });

@@ -1,4 +1,6 @@
-import { hasCurrentEntitlementCoverage } from './entitlement-coverage.js';
+import { BILLING_PORTAL_URL, hasCurrentEntitlementCoverage, isTerminalBillingStatus } from './entitlement-coverage.js';
+
+export { BILLING_PORTAL_URL, isTerminalBillingStatus, TERMINAL_BILLING_STATUSES } from './entitlement-coverage.js';
 /**
  * Entitlement enforcement middleware for the Vercel API gateway.
  *
@@ -28,7 +30,7 @@ import { hasCurrentEntitlementCoverage } from './entitlement-coverage.js';
  * a backend outage costs one lookup per user per window, not one per request.
  */
 
-import { getCachedJson, setCachedJson } from './redis.js';
+import { deleteRedisKey, getCachedJson, setCachedJson } from './redis.js';
 
 // ---------------------------------------------------------------------------
 // Types
@@ -39,6 +41,7 @@ import { getCachedJson, setCachedJson } from './redis.js';
 // four surfaces cannot silently drift when a status is added.
 export type BillingVerificationStatus =
   | 'subscription_lapsed'
+  | 'payment_failed'
   | 'renewal_verification_pending'
   | 'renewal_verification_failed';
 
@@ -136,6 +139,10 @@ export interface CachedEntitlements {
        */
       desktopKeyRequestsPerDay?: number;
       desktopKeyBurstPerMinute?: number;
+      /** Max stored programmatic v2 webhook subscriptions per account. */
+      webhookSubscriptionsMax?: number;
+      /** Max outbound webhook deliveries per UTC day across the account (`null` = unlimited). */
+      webhookDeliveriesPerDay?: number | null;
     };
   };
   validUntil: number;
@@ -236,12 +243,14 @@ const ENDPOINT_ENTITLEMENTS: Record<string, number> = {
   '/api/supply-chain/v1/get-country-chokepoint-index': 1,
   '/api/supply-chain/v1/get-bypass-options': 1,
   '/api/supply-chain/v1/get-country-cost-shock': 1,
+  '/api/intelligence/v1/compute-energy-shock': 1,
   '/api/supply-chain/v1/get-route-explorer-lane': 1,
   '/api/supply-chain/v1/get-route-impact': 1,
   '/api/supply-chain/v1/get-country-products': 1,
   '/api/supply-chain/v1/get-multi-sector-cost-shock': 1,
   '/api/supply-chain/v1/get-sector-dependency': 1,
   '/api/trade/v1/list-comtrade-flows': 1,
+  '/api/trade/v1/get-monthly-sitc-trade': 1,
   '/api/trade/v1/get-tariff-trends': 1,
   '/api/trade/v1/get-bilateral-tariff': 1,
   '/api/trade/v1/get-us-import-duty': 1,
@@ -273,6 +282,11 @@ const ENDPOINT_ENTITLEMENTS: Record<string, number> = {
   // Tier-gated so the gateway resolves the session and stamps the trusted
   // user id the handler reads; an anonymous or keyless caller never reaches it.
   '/api/news/v1/list-sent-alerts': 1,
+  // Account-private living investigation mutations and user state (War Room).
+  '/api/investigations/v1/subscribe-investigation-tripwire': 1,
+  '/api/investigations/v1/vote-investigation': 1,
+  '/api/investigations/v1/pin-investigation': 1,
+  '/api/investigations/v1/get-investigation-user-state': 1,
 };
 
 const CONVEX_INTERNAL_ENTITLEMENTS_PATH = '/api/internal-entitlements';
@@ -469,14 +483,14 @@ function clampRetryAfterSeconds(raw: number | undefined): number {
 function isBillingVerificationStatus(
   value: unknown,
 ): value is NonNullable<CachedEntitlements['billingStatus']> {
-  return value === 'subscription_lapsed'
+  return isTerminalBillingStatus(value)
     || value === 'renewal_verification_pending'
     || value === 'renewal_verification_failed';
 }
 
 function billingMarkerTtlSeconds(entitlements: CachedEntitlements): number | null {
   if (!isBillingVerificationStatus(entitlements.billingStatus)) return null;
-  if (entitlements.billingStatus === 'subscription_lapsed') {
+  if (isTerminalBillingStatus(entitlements.billingStatus)) {
     return LAPSED_BILLING_MARKER_TTL_SECONDS;
   }
   return clampRetryAfterSeconds(entitlements.retryAfterSeconds);
@@ -563,6 +577,27 @@ export interface GetEntitlementsOptions {
    * MCP pre-check for that one tool turns it on.
    */
   requireTravelRiskShape?: boolean;
+  /**
+   * Skip the Redis entitlement cache and in-process negative cache so
+   * post-payment activation polling observes Convex state immediately.
+   */
+  bypassCache?: boolean;
+}
+
+/**
+ * Actively evict a user's Redis entitlement entry (`entitlements:<env>:<userId>`)
+ * and in-process unavailable marker (e.g., when post-payment polling confirms
+ * active paid access so stale free/negative cache entries clear immediately).
+ */
+export async function evictEntitlementCache(userId: string): Promise<void> {
+  if (!userId) return;
+  _unavailableUntil.delete(userId);
+  try {
+    await deleteRedisKey(`entitlements:${ENV_PREFIX}:${userId}`, true);
+  } catch (err) {
+    // sentry-coverage-ok: best-effort cache eviction after fresh Convex read; stale Redis entries expire via short TTL.
+    console.warn('[entitlement-check] cache eviction failed (non-fatal):', err instanceof Error ? err.message : String(err));
+  }
 }
 
 export async function getEntitlements(
@@ -573,12 +608,14 @@ export async function getEntitlements(
   // rather than re-paying the backend's 3s budget. Only the synthesized
   // verificationUnavailable answer is cached here — never a confirmed row and
   // never a fail-closed null, both of which have their own (Redis) cache policy.
-  const unavailable = _unavailableUntil.get(userId);
-  if (unavailable !== undefined) {
-    if (unavailable.expiresAt > Date.now()) {
-      return unavailableEntitlements(unavailable.retryAfterSeconds);
+  if (!options.bypassCache) {
+    const unavailable = _unavailableUntil.get(userId);
+    if (unavailable !== undefined) {
+      if (unavailable.expiresAt > Date.now()) {
+        return unavailableEntitlements(unavailable.retryAfterSeconds);
+      }
+      _unavailableUntil.delete(userId);
     }
-    _unavailableUntil.delete(userId);
   }
 
   // Coalesced per (user, shape requirement): a desktop-shape read must not be
@@ -586,6 +623,7 @@ export async function getEntitlements(
   let inFlightKey = userId;
   if (options.requireDesktopKeyShape) inFlightKey += '\u0000desktop-key-shape';
   if (options.requireTravelRiskShape) inFlightKey += '\u0000travel-risk-shape';
+  if (options.bypassCache) inFlightKey += '\u0000bypass-cache';
   const existing = _inFlight.get(inFlightKey);
   if (existing) return existing;
 
@@ -656,7 +694,9 @@ async function _getEntitlementsImpl(
 ): Promise<CachedEntitlements | null> {
   try {
     // Redis cache check (raw=true: entitlements use user-scoped keys, no deployment prefix)
-    const cached = await getCachedJson(`entitlements:${ENV_PREFIX}:${userId}`, true);
+    const cached = options.bypassCache
+      ? null
+      : await getCachedJson(`entitlements:${ENV_PREFIX}:${userId}`, true);
 
     if (cached && typeof cached === 'object') {
       const ent = cached as CachedEntitlements;
@@ -774,6 +814,7 @@ async function _getEntitlementsImpl(
     const result = await response.json() as CachedEntitlements | null;
 
     if (result) {
+      if (options.bypassCache) return result as CachedEntitlements;
       // Populate Redis cache for subsequent requests (15-min TTL, raw key).
       //
       // Cache-write failures must NOT collapse "entitlement confirmed by Convex"
@@ -819,6 +860,14 @@ export type BillingVerificationInput = Pick<
   'billingStatus' | 'retryAfterSeconds' | 'verificationUnavailable'
 >;
 
+
+/**
+ * A paused subscription cannot be fixed by buying again: checkout is blocked
+ * while the hold lasts, so the copy sends the caller to the billing portal.
+ */
+export const PAYMENT_FAILED_MESSAGE =
+  `Payment failed. Update your payment method at ${BILLING_PORTAL_URL} to restore access.`;
+
 /** Wire code for a billing-verification denial, mirrored into `X-Billing-Verification`. */
 export type BillingVerificationCode =
   | BillingVerificationStatus
@@ -833,8 +882,8 @@ export function isBillingVerificationCode(
 
 export interface BillingVerificationDenial {
   /**
-   * False ONLY for a lapse the provider confirmed. Everything else in this
-   * union is a statement about the *verification*, not the subscription, so a
+   * False ONLY for a state the provider confirmed (lapsed or paused). Everything
+   * else in this union is a statement about the *verification*, not the subscription, so a
    * caller that renders it as terminal reproduces #5600.
    */
   retryable: boolean;
@@ -896,15 +945,14 @@ export function classifyBillingVerification(
   const status = entitlements?.billingStatus;
   if (!isBillingVerificationStatus(status)) return null;
 
-  if (status === 'subscription_lapsed') {
-    // The ONLY terminal member: the provider confirmed coverage ended, so
-    // retrying cannot flip it (tests/premium-denial.test.mts pins the same
-    // reading on the client side).
+  if (isTerminalBillingStatus(status)) {
+    // The provider confirmed the state, so retrying cannot flip it
+    // (tests/premium-denial.test.mts pins the same reading on the client side).
     return {
       retryable: false,
       code: status,
       retryAfterSeconds: 0,
-      message: 'Subscription lapsed',
+      message: status === 'payment_failed' ? PAYMENT_FAILED_MESSAGE : 'Subscription lapsed',
       status: 403,
     };
   }

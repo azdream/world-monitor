@@ -56,17 +56,14 @@ export const TIER1_NUMERIC_IDS = {
 // Territories with no CII row, by ISO2 and source id, and the Tier-1 row they count toward.
 export const ATTRIBUTED_TERRITORIES = { PS: 'IL' };
 const TERRITORY_NUMERIC_IDS = { PS: '275' };
-export const RUSSIA_NUMERIC_ID = '643';
+const RUSSIA_NUMERIC_ID = '643';
 // Every Natural Earth polygon of Russia whose bounding box lies inside this box is Crimea.
-export const CRIMEA_BOX = { minLon: 32.2, maxLon: 36.8, minLat: 44.2, maxLat: 46.3 };
+const CRIMEA_BOX = { minLon: 32.2, maxLon: 36.8, minLat: 44.2, maxLat: 46.3 };
 const FRANCE_NUMERIC_ID = '250';
 // Metropolitan France and Corsica; French polygons outside it are overseas regions.
 const METROPOLITAN_FRANCE_BOX = { minLon: -6, maxLon: 10, minLat: 41, maxLat: 52 };
 
-// decodeArcs, simplifyArc, geometryPolygons, polygonBox and insideBox are also
-// used by scripts/generate-firms-region-borders.mjs, so both border files share
-// one decoding and simplification.
-export function decodeArcs(topology) {
+function decodeArcs(topology) {
   const [sx, sy] = topology.transform.scale;
   const [tx, ty] = topology.transform.translate;
   return topology.arcs.map((arc) => {
@@ -89,7 +86,7 @@ function perpendicularDistance(p, a, b) {
   return Math.hypot(p.lon - (a.lon + t * dx), p.lat - (a.lat + t * dy));
 }
 
-export function simplifyArc(points, tolerance) {
+function simplifyArc(points, tolerance) {
   if (points.length <= 2) return points;
   const keep = new Uint8Array(points.length);
   keep[0] = 1;
@@ -120,13 +117,13 @@ export function simplifyArc(points, tolerance) {
   return kept;
 }
 
-export function geometryPolygons(geometry) {
+function geometryPolygons(geometry) {
   if (geometry.type === 'Polygon') return [geometry.arcs];
   if (geometry.type === 'MultiPolygon') return geometry.arcs;
   return [];
 }
 
-export function polygonBox(polygon, arcs) {
+function polygonBox(polygon, arcs) {
   const box = { minLon: Infinity, maxLon: -Infinity, minLat: Infinity, maxLat: -Infinity };
   for (const ring of polygon) {
     for (const index of ring) {
@@ -141,7 +138,7 @@ export function polygonBox(polygon, arcs) {
   return box;
 }
 
-export function insideBox(inner, outer) {
+function insideBox(inner, outer) {
   return inner.minLon >= outer.minLon && inner.maxLon <= outer.maxLon
     && inner.minLat >= outer.minLat && inner.maxLat <= outer.maxLat;
 }

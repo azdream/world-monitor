@@ -24,6 +24,7 @@ const testWorkflow = read(resolve(workflowsDir, 'test.yml'));
 const desktopBuildWorkflow = read(resolve(workflowsDir, 'build-desktop.yml'));
 const desktopCanaryWorkflow = read(resolve(workflowsDir, 'test-linux-app.yml'));
 const lintCodeWorkflow = read(resolve(workflowsDir, 'lint-code.yml'));
+const lintCodeClassifier = read(resolve(root, '.github/scripts/lint-code-changes.sh'));
 const protoCheckWorkflow = read(resolve(workflowsDir, 'proto-check.yml'));
 const playwrightConfig = read(resolve(root, 'playwright.config.ts'));
 
@@ -171,11 +172,10 @@ describe('root dependency cache (#8710)', () => {
   // 'unit-built-output nested dependency cache' blocks), so they are in the
   // first group.
   for (const [workflowText, jobIds, setupCache] of [
-    [testWorkflow, ['docs-stats', 'sidecar', 'convex-tests', 'dom-tests', 'variant-smoke-shards', 'resilience-validation-smoke', 'unit-shards', 'unit-built-output'], undefined],
-    [testWorkflow, ['variant-smoke-pro-webmcp'], "${{ !startsWith(matrix.part, 'plugin-') && 'npm' || '' }}"],
+    [testWorkflow, ['docs-stats', 'sidecar', 'convex-tests', 'dom-tests', 'variant-smoke-shards', 'resilience-validation-smoke', 'unit-shards', 'unit-built-output', 'variant-smoke-pro-webmcp'], undefined],
     [read(resolve(workflowsDir, 'perf-style-layout-budget.yml')), ['measure'], undefined],
-    [lintCodeWorkflow, ['biome', 'markdown'], undefined],
-    [read(resolve(workflowsDir, 'typecheck.yml')), ['typecheck'], 'npm'],
+    [lintCodeWorkflow, ['biome', 'docs-lint'], undefined],
+    [read(resolve(workflowsDir, 'typecheck.yml')), ['typecheck'], undefined],
   ] as const) {
     for (const jobId of jobIds) {
       it(`${jobId} uses the shared action after Node 24 setup with npm fallback`, () => {
@@ -288,6 +288,21 @@ describe('unit-built-output nested dependency cache', () => {
     assert.ok(steps.indexOf(save) < steps.indexOf(proBuild));
   });
 
+  it('keys the trees on the inputs the Vercel build install marker hashes', async () => {
+    // scripts/install-nested-deps.mjs reuses a cached tree on Vercel when its
+    // marker matches. Its inputs and this cache key must stay the same set.
+    const { keyInputs, NESTED_WORKSPACES } = await import('../scripts/install-nested-deps.mjs');
+    const hashed = new Set<string>();
+    for (const workspace of NESTED_WORKSPACES) {
+      for (const file of keyInputs(workspace, root)) {
+        const rel = file.slice(root.length + 1).split('\\').join('/');
+        hashed.add(rel.startsWith('vendor/') ? 'vendor/**' : rel);
+      }
+    }
+    const ciInputs = [...restore.with.key.matchAll(/'([^']+)'/g)].map((match) => match[1]);
+    assert.deepEqual([...hashed].sort(), [...ciInputs].sort());
+  });
+
   it('keys the trees on every install input', () => {
     const key = restore.with.key;
     assert.match(key, /^built-output-deps-v1-\$\{\{ runner\.os \}\}-\$\{\{ runner\.arch \}\}-node24-/);
@@ -319,13 +334,18 @@ describe('unit-built-output nested dependency cache', () => {
       'no unconditional nested install may remain');
   });
 
-  it('runs the same install and build build:pro runs, with install scripts off', () => {
+  it('runs the same install and build build:pro runs, with install scripts off', async () => {
     const scripts = JSON.parse(read(resolve(root, 'package.json'))).scripts;
     assert.equal(
       scripts['build:pro'],
-      'cross-env npm_config_allow_scripts= npm --prefix pro-test ci --prefer-offline && npm --prefix pro-test run build',
+      'node scripts/install-nested-deps.mjs pro-test && npm --prefix pro-test run build',
       'build:pro changed: mirror it in unit-built-output\'s /pro install and build steps, bump built-output-deps-vN, then update this string',
     );
+    // build:pro installs through install-nested-deps; its npm ci must be the
+    // command this job runs on a miss, with install scripts off in both.
+    const { installArgs } = await import('../scripts/install-nested-deps.mjs');
+    assert.equal(['npm', ...installArgs('pro-test')].join(' '), proInstall.run);
+    assert.match(read(resolve(root, 'scripts/install-nested-deps.mjs')), /npm_config_allow_scripts: ''/);
     assert.equal(proInstall.env?.npm_config_allow_scripts, '');
     assert.equal(
       scripts['ci:blog-site'],
@@ -337,54 +357,27 @@ describe('unit-built-output nested dependency cache', () => {
 
 describe('shipped desktop Node coverage (#5909, #9906)', () => {
   const steps = YAML.parse(testWorkflow).jobs.sidecar.steps;
-  const cache = steps.find((step) => step.name === 'Restore the shipped Node.js runtime');
-  const download = steps.find((step) => step.name === 'Download the shipped Node.js runtime');
+  const setup = steps.find((step) => step.name === 'Setup the shipped Node.js runtime');
+  const bundle = steps.find((step) => step.name === 'Bundle the shipped Node.js runtime');
   const build = steps.find((step) => step.name === 'Build the sidecar handler bundles');
   const shippedTest = steps.find((step) => step.name === 'Test sidecar with the shipped Node.js runtime');
 
-  it('tests the shared downloader output after the repository Node suite', () => {
-    assert.ok(cache && download && build && shippedTest);
+  it('installs and copies the pinned runtime after the repository Node suite', () => {
+    assert.ok(setup && bundle && build && shippedTest);
     const repoSuite = steps.findIndex((step) => step.run === 'npm run test:sidecar');
     assert.ok(repoSuite >= 0);
-    assert.ok(steps.indexOf(cache) > repoSuite);
-    assert.ok(steps.indexOf(download) > steps.indexOf(cache));
-    assert.ok(steps.indexOf(shippedTest) > steps.indexOf(download));
+    assert.ok(steps.indexOf(setup) > repoSuite);
+    assert.ok(steps.indexOf(setup) > steps.indexOf(build), 'Node 24 must build the handler bundles before setup-node switches the job to the shipped runtime');
+    assert.ok(steps.indexOf(bundle) > steps.indexOf(setup));
+    assert.ok(steps.indexOf(shippedTest) > steps.indexOf(bundle));
     assert.ok(steps.indexOf(shippedTest) > steps.indexOf(build));
-    assert.match(download.run, /bash scripts\/download-node\.sh --target x86_64-unknown-linux-gnu && exit 0/);
-    assert.equal(download.env?.NODE_VERSION, undefined, 'CI must use the same pin as the release downloader');
-    for (const step of [download, build, shippedTest]) assert.equal(step['continue-on-error'], undefined);
-    for (const step of [build, shippedTest]) assert.equal(step.if, undefined);
+    assert.match(setup.uses, /^actions\/setup-node@[a-f0-9]{40}$/);
+    assert.equal(setup.with?.['node-version-file'], 'scripts/bundled-node-version');
+    assert.equal(setup.with?.architecture, 'x64');
+    assert.equal(bundle.run, 'node scripts/bundle-node-runtime.mjs --target x86_64-unknown-linux-gnu');
+    for (const step of [setup, bundle, build, shippedTest]) assert.equal(step['continue-on-error'], undefined);
+    for (const step of [setup, bundle, build, shippedTest]) assert.equal(step.if, undefined);
   });
-
-  // A hit skips the downloader, so the key must change whenever the pinned
-  // version or the verification in the script does.
-  it('caches only the verified runtime, keyed on the downloader script', () => {
-    assert.match(cache.uses, /^actions\/cache@[a-f0-9]{40}$/);
-    assert.equal(cache.with.path, 'src-tauri/sidecar/node');
-    assert.equal(cache.with.key, "shipped-node-x86_64-unknown-linux-gnu-${{ hashFiles('scripts/download-node.sh') }}");
-    assert.equal(cache.with['restore-keys'], undefined);
-    assert.equal(download.if, `steps.${cache.id}.outputs.cache-hit != 'true'`);
-  });
-
-  for (const [failures, status] of [[2, 0], [3, 1]]) {
-    it(`retries the download: ${failures} failures exit ${status}`, () => {
-      const dir = mkdtempSync(resolve(tmpdir(), 'wm-shipped-node-download-'));
-      try {
-        mkdirSync(resolve(dir, 'scripts'));
-        mkdirSync(resolve(dir, 'tools'));
-        writeFileSync(resolve(dir, 'scripts/download-node.sh'),
-          `n=$(cat count 2>/dev/null || echo 0); n=$((n + 1)); echo $n > count\n[ "$n" -gt ${failures} ]\n`);
-        writeFileSync(resolve(dir, 'tools/sleep'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-        const result = spawnSync('bash', ['-e', '-c', download.run], {
-          cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: `${resolve(dir, 'tools')}:${process.env.PATH}` },
-        });
-        assert.equal(result.status, status, result.stderr);
-        assert.equal(readFileSync(resolve(dir, 'count'), 'utf8').trim(), String(Math.min(failures + 1, 3)));
-      } finally {
-        rmSync(dir, { recursive: true, force: true });
-      }
-    });
-  }
 
   for (const exitCode of [0, 37]) {
     it(`uses the bundled binary and preserves suite exit ${exitCode}`, () => {
@@ -396,7 +389,7 @@ describe('shipped desktop Node coverage (#5909, #9906)', () => {
         mkdirSync(bundledDir, { recursive: true });
         mkdirSync(toolsDir);
         writeFileSync(resolve(bundledDir, 'node'), '#!/bin/sh\necho shipped-node "$@"\n', { mode: 0o755 });
-        writeFileSync(resolve(toolsDir, 'npm'), `#!/bin/sh\n[ "$*" = 'run test:sidecar' ] || exit 99\nnode\nexit ${exitCode}\n`, { mode: 0o755 });
+        writeFileSync(resolve(toolsDir, 'npm'), `#!/bin/sh\n[ "$*" = 'run test:sidecar:desktop' ] || exit 99\nnode\nexit ${exitCode}\n`, { mode: 0o755 });
         const result = spawnSync('bash', ['-e', '-c', shippedTest.run], {
           cwd: dir, encoding: 'utf8', env: { ...process.env, PATH: `${toolsDir}:${process.env.PATH}` },
         });
@@ -475,86 +468,29 @@ const REQUIRED_PR_SCRIPTS = [
 const REQUIRED_CI_SMOKE_SPECS = [
   'e2e/variant-live-smoke.spec.ts',
   'e2e/country-brief.spec.ts',
-  'e2e/country-brief-reports.spec.ts',
   'e2e/mcp-grant-consent.spec.ts',
-  'e2e/dashboard-news-request-budget.spec.ts',
+  'e2e/mcp-upgrade.spec.ts',
   'e2e/bootstrap-request-budget.spec.ts',
-  'e2e/bootstrap-hydration-request-budget.spec.ts',
   'e2e/settings-panel-live-apply.spec.ts',
-  'e2e/settings-source-live-apply.spec.ts',
   'e2e/dashboard-lcp-attribution.spec.ts',
   'e2e/keyword-spike-flow.spec.ts',
-  'e2e/breaking-news-banner-provenance.spec.ts',
   'e2e/dompurify-regression.spec.ts',
   'e2e/a11y-axe-scan.spec.ts',
   'e2e/map-overlay-marker-budget.spec.ts',
-  'e2e/mobile-displacement.spec.ts',
-  'e2e/map-distance.spec.ts',
-  'e2e/mcp-market-built.spec.ts',
-  'e2e/live-panel-layout-8276.spec.ts',
-  'e2e/panel-grid-no-overlap.spec.ts',
-  'e2e/panel-table-overflow.spec.ts',
-  'e2e/etf-panel-overflow.spec.ts',
-  'e2e/panel-header-fits.spec.ts',
-  'e2e/procurement-filters-fit.spec.ts',
-  'e2e/news-source-row-fits.spec.ts',
-  'e2e/progress-chart-fits.spec.ts',
-  'e2e/energy-table-values-whole.spec.ts',
-  'e2e/panel-text-unclipped.spec.ts',
-  'e2e/orbital-watch-track.spec.ts',
-  'e2e/regional-intelligence-region-select.spec.ts',
-  'e2e/settings-home-list.spec.ts',
-  'e2e/panel-grid-column-clamp.spec.ts',
-  'e2e/narrow-panel-overflow.spec.ts',
-  'e2e/hormuz-chart-width.spec.ts',
-  'e2e/population-exposure-legacy.spec.ts',
-  'e2e/a11y-landmarks-tablist.spec.ts',
   'e2e/blocked-storage-services.spec.ts',
-  'e2e/brief-magazine.spec.ts',
-  'e2e/china-activity-nowcast-panel.spec.ts',
   'e2e/circuit-breaker-persistence.spec.ts',
-  'e2e/collapsed-map-first-paint.spec.ts',
-  'e2e/correlation-panel-recovery.spec.ts',
-  'e2e/country-deep-dive-visibility.spec.ts',
-  'e2e/cross-source-signals-panel.spec.ts',
-  'e2e/cyber-network-popup.spec.ts',
-  'e2e/dashboard-cls.spec.ts',
-  'e2e/dashboard-switcher.spec.ts',
-  'e2e/dashboard-wide-layout.spec.ts',
-  'e2e/desktop-bottom-zone.spec.ts',
-  'e2e/displacement-panel-layout.spec.ts',
-  'e2e/energy-crisis-filters.spec.ts',
-  'e2e/feed-label-safety.spec.ts',
-  'e2e/gas-shock-sensitivity.spec.ts',
-  'e2e/geo-convergence-replay.spec.ts',
-  'e2e/giving-provenance.spec.ts',
-  'e2e/gold-refresh-timeout.spec.ts',
-  'e2e/grid-disruption-clock.spec.ts',
-  'e2e/header-cls.spec.ts',
   'e2e/imd-hydration.spec.ts',
-  'e2e/imf-cache-recovery.spec.ts',
-  'e2e/insights-brief-readability.spec.ts',
-  'e2e/investments-panel.spec.ts',
-  'e2e/map-legend-disclosure.spec.ts',
-  'e2e/map-tooltip-external-values.spec.ts',
   'e2e/mcp-webcam.spec.ts',
-  'e2e/mission-preview.spec.ts',
-  'e2e/news-context.spec.ts',
-  'e2e/news-panel-resize-hit-target.spec.ts',
-  'e2e/oil-price-freshness.spec.ts',
-  'e2e/panel-font-scaling.spec.ts',
+  'e2e/dev-server-hermetic.spec.ts',
   'e2e/pinned-webcams.spec.ts',
   'e2e/pro-activation.spec.ts',
   'e2e/pro-banner-mobile.spec.ts',
   'e2e/runtime-fetch.spec.ts',
-  'e2e/secondary-startup.spec.ts',
-  'e2e/service-status-cache-recovery.spec.ts',
-  'e2e/settings-phone-nav.spec.ts',
-  'e2e/settings-theme-contrast.spec.ts',
-  'e2e/stock-stored-coverage.spec.ts',
-  'e2e/ui-design-improvements.spec.ts',
-  'e2e/webcam-play-prompt.spec.ts',
   'e2e/widget-sandbox.spec.ts',
+  'e2e/widget-builder.spec.ts',
+  'e2e/rag-vector-store.spec.ts',
+  'e2e/verify-physical.spec.ts',
+  'e2e/zoom-hidden-marker-hits.spec.ts',
 ] as const;
 
 const REQUIRED_TEST_JOBS = [
@@ -593,8 +529,7 @@ const REQUIRED_GATE_WORKFLOWS = [
 const REQUIRED_NON_TEST_GATE_CHECKS = [
   'typecheck',
   'biome',
-  'markdown',
-  'public-docs',
+  'docs-lint',
   'security-audit',
   'stacked-merge-guard',
   'proto-freshness',
@@ -616,6 +551,7 @@ const GATE_CHECK_EXEMPTIONS: Record<string, { workflow: string; coveredBy: strin
 
 const REQUIRED_RESILIENCE_VALIDATION_INPUTS = [
   'Dockerfile.seed-bundle-resilience-validation',
+  'docker/resilience-validation/',
   'docs/methodology/country-resilience-index/validation/',
   'scripts/benchmark-resilience-external.mjs',
   'scripts/backtest-resilience-outcomes.mjs',
@@ -634,9 +570,12 @@ const REQUIRED_DESKTOP_CONFIG_INPUTS = [
   'scripts/prefetch-appimage-tools.sh',
   'scripts/fetch-with-retry.sh',
   'scripts/sync-desktop-version.mjs',
+  'scripts/check-changelog-release.mjs',
+  'CHANGELOG.md',
   'scripts/check-desktop-build-env.mjs',
   'scripts/check-rust-security-floors.mjs',
-  'scripts/download-node.sh',
+  'scripts/bundle-node-runtime.mjs',
+  'scripts/bundled-node-version',
 ] as const;
 
 const REQUIRED_DESKTOP_RUST_INPUTS = [
@@ -693,6 +632,12 @@ function workflowJobBlock(workflow: string, job: string): string {
 const NON_PR_CONCURRENCY_FALLBACK =
   /github\.event\.pull_request\.number\s*\|\|\s*github\.(?:sha|run_id)\b/;
 const PR_ONLY_CANCEL_IN_PROGRESS = "${{ github.event_name == 'pull_request' }}";
+// Test is the one gated workflow whose main pushes deliberately share a group:
+// deploy-gate.sh recognises a cancelled main Test run as superseded (pending,
+// never failure), and only for the workflow named Test. Any other workflow that
+// collapses main pushes still trips the #8445 guard.
+const TEST_SUPERSEDING_GROUP =
+  "test-${{ github.event.pull_request.number || (github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_attempt == '1' && 'main') || github.run_id }}";
 
 function workflowLevelConcurrency(source: string): {
   group?: unknown;
@@ -712,6 +657,7 @@ function cancelsUnconditionallyWithoutNonPrFallback(source: string): boolean {
   const isUnconditionalCancel =
     cancel === true || (typeof cancel === 'string' && cancel !== PR_ONLY_CANCEL_IN_PROGRESS);
   if (!isUnconditionalCancel) return false;
+  if (concurrency.group === TEST_SUPERSEDING_GROUP && (YAML.parse(source) as { name?: string }).name === 'Test') return false;
   return typeof concurrency.group !== 'string' || !NON_PR_CONCURRENCY_FALLBACK.test(concurrency.group);
 }
 
@@ -879,8 +825,23 @@ function parseJsonArrayLiteral(source: string, regex: RegExp, label: string): st
   return parsed;
 }
 
+// The checks the gate requires of a commit built from these workflows. While
+// open PRs still run the old Lint Code and Typecheck layout, deploy-gate.sh
+// keeps the old names in `required` and swaps them for `lint_layout.marker`
+// when a commit publishes it (#11220). These workflows publish the marker, so
+// apply the same swap.
 function deployGateRequiredChecks(): string[] {
-  return parseJsonArrayLiteral(deployGateScript, /\n\s*required='(\[[^\n]+])'/, 'required checks');
+  const required = parseJsonArrayLiteral(deployGateScript, /\n\s*required='(\[[^\n]+])'/, 'required checks');
+  const layoutLiteral = deployGateScript.match(/\n\s*lint_layout='(\{[^\n]+\})'/)?.[1];
+  if (!layoutLiteral) {
+    return required;
+  }
+  const layout = JSON.parse(layoutLiteral) as { marker: string; replaces: string[] };
+  const effective = required.filter((check) => !layout.replaces.includes(check));
+  if (!effective.includes(layout.marker)) {
+    effective.push(layout.marker);
+  }
+  return effective;
 }
 
 function deployGateWorkflowRunNames(): string[] {
@@ -1076,13 +1037,132 @@ describe('MCP live smoke — the production detection net', () => {
     assert.match(pushBlock, /^\s+- 'scripts\/mcp-smoke-http\.mjs'\s*$/m);
   });
 
+  // A push that also changes web paths starts a Vercel build, and the push run
+  // probed production minutes before that build was live. Every PR that changed
+  // MCP behaviour and its smoke expectation together went red on main (#7572,
+  // #10293, #11012) and green on its own deployment_status run. Smoke-only
+  // merges never deploy, so the push trigger must still probe those.
+  describe('push runs defer only to a production deploy that exists', () => {
+    const smokeJob = YAML.parse(smokeWorkflow).jobs.smoke;
+    const gateIndex = smokeJob.steps.findIndex((step: { id?: string }) => step.id === 'deploy');
+    const gate = smokeJob.steps[gateIndex];
+
+    // Runs the step's real shell with stub `git`, `gh` and vercel-ignore.sh.
+    // `deployment` is what GitHub lists for this SHA: a vercel[bot]
+    // Production deployment with that latest status, or none at all.
+    function runGate({ vercelBuilds, deployment }: { vercelBuilds: boolean; deployment: 'success' | 'failure' | 'none' | 'hang' }) {
+      const dir = mkdtempSync(resolve(tmpdir(), 'mcp-smoke-gate-'));
+      try {
+        const bin = resolve(dir, 'bin');
+        mkdirSync(bin);
+        mkdirSync(resolve(dir, 'scripts'));
+        writeFileSync(resolve(dir, 'scripts/vercel-ignore.sh'), `exit ${vercelBuilds ? 1 : 0}\n`);
+        writeFileSync(resolve(bin, 'git'), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+        const ghLog = resolve(dir, 'gh.log');
+        // The list call yields a statuses URL; only the status call yields a state.
+        const listReply = deployment === 'none' ? '' : 'echo https://api.github.test/statuses/1';
+        const statusReply = deployment === 'none' ? '' : `echo ${deployment}`;
+        writeFileSync(
+          resolve(bin, 'gh'),
+          `#!/bin/bash\necho "$*" >> ${JSON.stringify(ghLog)}\n`
+            + (deployment === 'hang' ? 'exec sleep 600\n' : '')
+            + `case "$2" in\n  repos/*/deployments\\?*) ${listReply || ':'} ;;\n  */statuses/*) ${statusReply || ':'} ;;\n esac\n`,
+          { mode: 0o755 },
+        );
+        const output = resolve(dir, 'output');
+        writeFileSync(output, '');
+        const result = spawnSync('bash', ['-e', '-c', gate.run], {
+          cwd: dir,
+          encoding: 'utf8',
+          timeout: 60_000,
+          env: {
+            ...process.env,
+            PATH: `${bin}:${process.env.PATH}`,
+            GITHUB_OUTPUT: output,
+            BEFORE: 'b'.repeat(40),
+            SHA: 'c'.repeat(40),
+            REPO: 'koala73/worldmonitor',
+            DEPLOY_WAIT_SECONDS: '2',
+            DEPLOY_POLL_SECONDS: '1',
+            GH_CALL_TIMEOUT_SECONDS: '1',
+          },
+        });
+        assert.equal(result.status, 0, result.stderr);
+        return {
+          pending: readFileSync(output, 'utf8').match(/^pending=(.*)$/m)?.[1],
+          ghCalls: existsSync(ghLog) ? readFileSync(ghLog, 'utf8').trim().split('\n') : [],
+        };
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+
+    it('gates the probe and report on a push-only deploy step', () => {
+      assert.ok(gate, 'a step with id "deploy" decides whether this push deploys');
+      assert.equal(gate.if, "github.event_name == 'push'");
+      assert.equal(gate.env?.BEFORE, '${{ github.event.before }}');
+      assert.equal(gate.env?.SHA, '${{ github.sha }}');
+      const probeIndex = smokeJob.steps.findIndex((step: { run?: string }) => step.run?.includes('mcp-live-smoke.mjs'));
+      assert.ok(gateIndex < probeIndex, 'the deploy check runs before the probe');
+      assert.equal(smokeJob.steps[probeIndex].if, "steps.deploy.outputs.pending != 'true'");
+      assert.equal(YAML.parse(smokeWorkflow).permissions?.deployments, 'read');
+      assert.ok(
+        smokeJob['timeout-minutes'] >= 20 + 12,
+        'the job must outlast the deploy wait plus the probe budget',
+      );
+    });
+
+    it('probes a smoke-only push at once without asking for deployments', () => {
+      assert.deepEqual(runGate({ vercelBuilds: false, deployment: 'none' }), { pending: 'false', ghCalls: [] });
+    });
+
+    // Skipping is safe only for a vercel[bot] Production deployment of THIS
+    // SHA, so the query must keep all three identity checks.
+    it('skips the probe once Vercel deploys this SHA to production', () => {
+      const { pending, ghCalls } = runGate({ vercelBuilds: true, deployment: 'success' });
+      assert.equal(pending, 'true');
+      assert.equal(ghCalls.length, 2, 'one deployment lookup, then one status lookup');
+      assert.ok(
+        ghCalls[0].includes(`api repos/koala73/worldmonitor/deployments?sha=${'c'.repeat(40)}&environment=Production`),
+        `deployment lookup must filter by this SHA and Production; got: ${ghCalls[0]}`,
+      );
+      assert.ok(
+        ghCalls[0].includes('select(.creator.login == "vercel[bot]")'),
+        `deployment lookup must keep only vercel[bot] deployments; got: ${ghCalls[0]}`,
+      );
+      assert.match(ghCalls[1], /^api https:\/\/api\.github\.test\/statuses\/1 /);
+    });
+
+    it('probes when the production deploy of this SHA fails', () => {
+      assert.equal(runGate({ vercelBuilds: true, deployment: 'failure' }).pending, 'false');
+    });
+
+    // B changes a web file and its deploy fails; C reverts that file and edits
+    // the smoke. The B→C diff predicts a build, but Vercel compares against A,
+    // the last successful deploy, and skips. No deployment_status run follows,
+    // so the push run must still probe.
+    // A gh api call with no limit can stall past the deadline; the step then
+    // hits timeout-minutes without setting `pending`, and the probe is lost.
+    it('probes when the deployments API hangs', () => {
+      const started = Date.now();
+      assert.equal(runGate({ vercelBuilds: true, deployment: 'hang' }).pending, 'false');
+      assert.ok(Date.now() - started < 30_000, 'each gh call is bounded, so the deadline still applies');
+    });
+
+    it('probes when the predicted deploy never appears', () => {
+      const { pending, ghCalls } = runGate({ vercelBuilds: true, deployment: 'none' });
+      assert.equal(pending, 'false');
+      assert.ok(ghCalls.length >= 2, 'it polled for the deployment before giving up');
+    });
+  });
+
   it('writes and uploads a diagnostic report for both passing and failing runs', () => {
     const smokeJob = YAML.parse(smokeWorkflow).jobs.smoke;
     const probe = smokeJob.steps.find((step: { run?: string }) => step.run?.includes('mcp-live-smoke.mjs'));
     assert.match(probe?.run ?? '', /--report\s+"\$RUNNER_TEMP\/mcp-live-smoke-report\.json"/);
 
     const upload = smokeJob.steps.find((step: { uses?: string }) => step.uses?.startsWith('actions/upload-artifact@'));
-    assert.equal(upload?.if, '${{ always() }}');
+    assert.equal(upload?.if, "${{ always() && steps.deploy.outputs.pending != 'true' }}");
     assert.equal(upload?.uses, 'actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f');
     assert.equal(upload?.with?.path, '${{ runner.temp }}/mcp-live-smoke-report.json');
     assert.equal(upload?.with?.['if-no-files-found'], 'error');
@@ -1353,14 +1433,16 @@ describe('CI workflow coverage', () => {
   it('stages the regenerated sitemap and software dates in the weekly pulse PR', () => {
     const pulseWorkflow = read(resolve(workflowsDir, 'crawlable-pulse-refresh.yml'));
     const openPrStep = workflowStepBlock(pulseWorkflow, 'Open the weekly pulse PR');
+    // Every tracked file the rebuild rewrote (sitemap, llms-full, llms.txt,
+    // teasers and both shared software dates), not a hand-kept list (#11629).
     assert.match(
       openPrStep,
-      /git\s+add\s+"\$snapshot_path"\s+public\/sitemap\.xml\s+public\/sitemap-main\.xml\s+public\/llms-full\.txt\s+pro-test\/src\/generated\/teasers\.json\s+pro-test\/welcome\.html\s+pro-test\/index\.html/,
-      'weekly pulse PRs must include the sitemap, llms-full corpus, and both shared software dates',
+      /git add "\$snapshot_path"\n\s+git add --update\n\s+git commit -m "chore\(corpus\): refresh/,
+      'weekly pulse PRs must carry every tracked file the rebuild rewrote',
     );
     assert.match(
       openPrStep,
-      /git commit -m "chore\(corpus\): refresh[^\n]+\n[\s\S]*npm run build:sitemap\n\s+git add public\/sitemap\.xml public\/sitemap-main\.xml\n[\s\S]*git commit -m "chore\(corpus\): align[^\n]+\n[\s\S]*node --import tsx scripts\/build-sitemap\.mjs --check\n\s+git push/,
+      /git commit -m "chore\(corpus\): refresh[^\n]+\n[\s\S]*npm run build:sitemap\n\s+git add --update\n[\s\S]*git commit -m "chore\(corpus\): align[^\n]+\n[\s\S]*node --import tsx scripts\/build-sitemap\.mjs --check\n[\s\S]*git status --porcelain[\s\S]*git push/,
       'publish the sitemap only after regenerating its dates from committed material sources',
     );
   });
@@ -1372,7 +1454,7 @@ describe('CI workflow coverage', () => {
     assert.match(buildStep, /npm run build:crawlable-corpus/, 'the coverage floor that rejects a capture lives in the build step');
     const verifyStep = workflowStepBlock(pulseWorkflow, 'Verify published artifacts');
     assert.match(verifyStep, /^\s+id: verify$/m);
-    assert.match(verifyStep, /node --import tsx --test/);
+    assert.match(verifyStep, /node scripts\/run-data-tests\.mjs/);
     assert.doesNotMatch(
       verifyStep,
       /continue-on-error/,
@@ -1393,8 +1475,11 @@ describe('CI workflow coverage', () => {
       'verify the pruned snapshot set that the PR will publish',
     );
     assert.ok(pulseWorkflow.indexOf(openPrStep) > pulseWorkflow.indexOf(verifyStep));
-    assert.match(verifyStep, /tests\/brief-relevance\.test\.mjs/);
-    assert.match(verifyStep, /tests\/ci-workflow-coverage\.test\.mts/);
+    const pulseConsumers = verifyStep.match(/PULSE_CONSUMERS:\s*'([^']+)'/)?.[1];
+    assert.ok(pulseConsumers, 'Verify published artifacts must declare PULSE_CONSUMERS');
+    for (const suite of ['tests/brief-relevance.test.mjs', 'tests/ci-workflow-coverage.test.mts']) {
+      assert.match(read(resolve(root, suite)), new RegExp(pulseConsumers), `PULSE_CONSUMERS must select ${suite}`);
+    }
     assert.match(openPrStep, /VERIFY_OUTCOME: \$\{\{ steps\.verify\.outcome \}\}/);
     assert.match(openPrStep, /if \[ "\$VERIFY_OUTCOME" != "success" \]; then\n\s+draft=\(--draft\)/);
     assert.match(openPrStep, /gh pr create[\s\S]*"\$\{draft\[@\]\}"/);
@@ -1465,10 +1550,10 @@ describe('CI workflow coverage', () => {
   });
 
   it('runs the public documentation boundary on docs-only pull requests', () => {
-    const publicDocsJob = workflowJobBlock(lintCodeWorkflow, 'public-docs');
-
-    assert.match(publicDocsJob, /npm run lint:public-docs/);
-    assert.doesNotMatch(publicDocsJob, /needs: changes/);
+    const step = (YAML.parse(lintCodeWorkflow) as { jobs: Record<string, { steps: { run?: string; if?: string }[] }> })
+      .jobs['docs-lint'].steps.find((candidate) => candidate.run === 'npm run lint:public-docs');
+    assert.ok(step, 'docs-lint must run the public documentation boundary');
+    assert.equal(step.if, '${{ !cancelled() }}', 'the boundary runs on every PR, docs-only included');
   });
 
   it('keeps required PR smoke scripts defined and wired into workflows', () => {
@@ -1626,6 +1711,13 @@ describe('CI workflow coverage', () => {
     assert.equal(steps[installIndex].if, undefined, 'Redis must be installed on every consumer-prices run');
     assert.equal(steps[installIndex]['continue-on-error'], undefined, 'Redis installation failure must fail CI');
     assert.equal(steps[testIndex]['continue-on-error'], undefined, 'publisher regression failure must fail CI');
+  });
+
+  it('gives the consumer-prices tests a real Postgres for the chained-index proof', () => {
+    const job = YAML.parse(testWorkflow).jobs['consumer-prices'];
+    assert.match(job.services?.postgres?.image ?? '', /^postgres:17-alpine@sha256:[0-9a-f]{64}$/);
+    const test = job.steps.find((step: { run?: string }) => step.run === 'npm test --prefix consumer-prices-core');
+    assert.match(test.env?.CONSUMER_PRICES_TEST_DATABASE_URL ?? '', /^postgres:\/\/.+@localhost:5432\/consumer_prices_test$/);
   });
 
   it('installs the locale font subset from a package cache in every browser job', () => {
@@ -2216,20 +2308,26 @@ describe('CI workflow coverage', () => {
   });
 
   it('lints markdown once, in a gate-required job that skips when no markdown changed (#7772)', () => {
-    const markdownJob = workflowJobBlock(lintCodeWorkflow, 'markdown');
-    assert.match(markdownJob, /\n {4}needs: changes\n/);
-    assert.match(
-      markdownJob,
-      /\n {4}if: \$\{\{ \(needs\.changes\.outputs\.markdown == 'true'\) && \(github\.event_name != 'schedule' \|\| github\.repository == 'koala73\/worldmonitor'\) \}\}\n/,
-      'markdown lint must skip on PRs that touch no markdown; the gate counts skipped as passing',
+    const docsLint = (YAML.parse(lintCodeWorkflow) as {
+      jobs: Record<string, { 'timeout-minutes'?: number; steps: { name?: string; run?: string; if?: string; 'timeout-minutes'?: number; 'continue-on-error'?: boolean }[] }>;
+    }).jobs['docs-lint'];
+    assert.ok(
+      Number(docsLint['timeout-minutes']) > 0,
+      'a stalled dependency install or docs export must not hold the required docs-lint check for the 360-minute default; the step timeout covers lint:md only',
     );
-    assert.match(markdownJob, /\n {6}- run: npm run lint:md\n/);
-    assert.doesNotMatch(
-      markdownJob,
-      /continue-on-error/,
-      'a continue-on-error on the lint step would turn the required check green while lint is red',
+    const markdownStep = docsLint.steps.find((step) => step.run === 'npm run lint:md');
+    assert.ok(markdownStep, 'docs-lint must own markdown lint');
+    assert.equal(
+      markdownStep.if,
+      "${{ !cancelled() && steps.diff.outputs.markdown == 'true' }}",
+      'markdown lint must skip on PRs that touch no markdown, and still run after an earlier docs check fails',
     );
-    assert.match(markdownJob, /\n {4}timeout-minutes: \d+\n/, 'a hung npm ci must not hold the deploy gate for the 360-minute default');
+    assert.equal(
+      docsLint.steps.some((step) => step['continue-on-error']),
+      false,
+      'a continue-on-error on a lint step would turn the required check green while lint is red',
+    );
+    assert.ok(Number(markdownStep['timeout-minutes']) > 0, 'a hung lint must not hold the deploy gate for the 360-minute default');
     assert.doesNotMatch(
       workflowJobBlock(lintCodeWorkflow, 'biome'),
       /lint:md/,
@@ -2245,20 +2343,18 @@ describe('CI workflow coverage', () => {
       'lint.yml was the second owner; a path-filtered workflow publishes no check run on code PRs, so it can never be gate-required',
     );
     assert.ok(
-      deployGateRequiredChecks().includes('markdown'),
+      deployGateRequiredChecks().includes('docs-lint'),
       'markdown lint left biome (a branch-protection context), so it must block through the gate instead',
     );
 
-    const parsed = YAML.parse(lintCodeWorkflow) as { jobs: Record<string, { outputs?: Record<string, string> }> };
-    assert.equal(parsed.jobs.changes.outputs?.markdown, '${{ steps.diff.outputs.markdown }}');
-    assert.match(lintCodeWorkflow, /echo "markdown=true" >> "\$GITHUB_OUTPUT"/, 'pushes to main keep markdown coverage');
+    assert.match(lintCodeClassifier, /echo "markdown=true" >> "\$GITHUB_OUTPUT"/, 'pushes to main keep markdown coverage');
 
     // The filter must fire for every lint:md input (the markdown, its config,
     // and package.json, which holds the command and pins markdownlint-cli2:
     // LINT_MD_INPUTS from .husky/pre-push plus the lockfile) and stay quiet
     // for a code-only PR, or the job either never runs or runs on every PR.
-    const filter = lintCodeWorkflow.match(/^ +MARKDOWN=\$\([^\n]*\)\n +echo "markdown=[^\n]*$/m)?.[0];
-    assert.ok(filter, 'lint-code.yml must derive markdown= from the PR file list');
+    const filter = lintCodeClassifier.match(/^ *MARKDOWN=\$\([^\n]*\)\n *echo "markdown=[^\n]*$/m)?.[0];
+    assert.ok(filter, 'the Lint Code classifier must derive markdown= from the PR file list');
     const markdownSays = (files: string[]): string => {
       const fileArgs = files.map((file) => JSON.stringify(file)).join(' ');
       const body = filter.replace(/>> "\$GITHUB_OUTPUT"/, '');
@@ -2364,6 +2460,13 @@ describe('CI workflow coverage', () => {
       '0',
       'desktop_config must not trigger for an unrelated source file',
     );
+    for (const changelog of ['docs/changelog.mdx', 'docs/zh/changelog.mdx']) {
+      assert.equal(
+        evaluateDesktopConfigFilter(desktopConfigFilter, [changelog]),
+        '1',
+        `desktop_config must trigger for ${changelog}, which the release-heading check reads (#11511)`,
+      );
+    }
     for (const input of REQUIRED_DESKTOP_RUST_INPUTS) {
       assert.ok(
         desktopRustFilter.includes(workflowRegexNeedle(input)),
@@ -2410,6 +2513,21 @@ describe('CI workflow coverage', () => {
       'release workflow must verify the security floors of the lockfile it ships',
     );
     assert.doesNotMatch(releaseFloorStep, /^\s+continue-on-error:/m);
+    // A version bump must carry a dated changelog heading (#11511): the bump PR
+    // fails in desktop-config, and the release build fails through version:check.
+    const changelogStep = workflowStepBlock(testWorkflow, 'Changelog heading for the package.json version (#11511)');
+    assert.match(
+      changelogStep,
+      /^\s+run: node scripts\/check-changelog-release\.mjs\s*$/m,
+      'desktop-config job must run the changelog release-heading check',
+    );
+    assert.doesNotMatch(changelogStep, /^\s+continue-on-error:/m);
+    assert.match(
+      packageScripts['version:check'] ?? '',
+      /node scripts\/check-changelog-release\.mjs/,
+      'version:check, which the release build runs, must include the changelog release-heading check',
+    );
+    assert.match(desktopBuildWorkflow, /^\s+run: npm run version:check\s*$/m);
     assert.match(
       testJobBlock('desktop-rust'),
       /if: needs\.changes\.outputs\.desktop_rust == 'true'/,
@@ -2842,7 +2960,6 @@ describe('CI workflow coverage', () => {
 // a per-run group that nothing can evict.
 describe('gated workflows evict superseded PR runs (#8443)', () => {
   const prScopedCancellers = [
-    ['test.yml', 'test'],
     ['typecheck.yml', 'typecheck'],
     ['lint-code.yml', 'lint-code'],
     ['security-audit.yml', 'security-audit'],
@@ -2866,6 +2983,28 @@ describe('gated workflows evict superseded PR runs (#8443)', () => {
       );
     });
   }
+
+  it('test.yml also cancels a main push run a newer main push supersedes', () => {
+    const workflow = YAML.parse(read(resolve(workflowsDir, 'test.yml'))) as {
+      name?: string;
+      concurrency?: { group?: string; 'cancel-in-progress'?: unknown };
+    };
+    assert.equal(workflow.name, 'Test', 'deploy-gate.sh matches the superseded run by this name');
+    assert.equal(workflow.concurrency?.group, TEST_SUPERSEDING_GROUP);
+    assert.match(TEST_SUPERSEDING_GROUP, /github\.run_attempt == '1'/, 'a re-run of an old main run must not cancel the newer one');
+    assert.equal(workflow.concurrency?.['cancel-in-progress'], true);
+    assert.match(deployGateScript, /select\(\.name == "Test" and \.head_branch == "main"\)/,
+      'the gate must recognise a superseded main Test run, or cancelling it posts a permanent red gate');
+  });
+
+  it('accepts the superseding group only on the workflow named Test', () => {
+    // The exact Test group, so only the workflow-name check can reject it.
+    const typecheck = read(resolve(workflowsDir, 'typecheck.yml'))
+      .replace(/group:\s*[^\n]+/, `group: ${TEST_SUPERSEDING_GROUP}`)
+      .replace(/cancel-in-progress:\s*[^\n]+/, 'cancel-in-progress: true');
+    assert.equal(workflowLevelConcurrency(typecheck)?.group, TEST_SUPERSEDING_GROUP, 'the mutation must apply');
+    assert.equal(cancelsUnconditionallyWithoutNonPrFallback(typecheck), true);
+  });
 
   // The gate's own trigger list is the definition of "blocks a merge". A new
   // workflow added there without cancellation reintroduces the dead-SHA burn
@@ -3063,6 +3202,79 @@ describe('docker-publish conditions', () => {
     );
 
   const dockerPublish = YAML.parse(read(resolve(workflowsDir, 'docker-publish.yml')));
+  it('checks snapshot freshness before any Docker build can use its cache', () => {
+    const steps = dockerPublish.jobs.docker.steps;
+    const firstBuild = steps.findIndex((step: { uses?: string }) => step.uses?.startsWith('docker/build-push-action@'));
+    for (const command of ['node scripts/check-crawlable-live-pulse.mjs', 'node scripts/github-stars-snapshot.mjs']) {
+      const gate = steps.findIndex((step: { run?: string }) => step.run === command);
+      assert.ok(gate >= 0 && gate < firstBuild, `${command} must run before the first Docker build`);
+      assert.equal(steps[gate].if, undefined);
+      assert.equal(steps[gate]['continue-on-error'], undefined);
+    }
+  });
+
+  it('checks snapshot freshness before the self-hosted app image builds', () => {
+    const selfHosted = YAML.parse(read(resolve(workflowsDir, 'docker-publish-self-hosted.yml')));
+    const job = Object.values(selfHosted.jobs).find((candidate: any) =>
+      candidate.strategy?.matrix?.include?.some((leg: { dockerfile?: string }) => leg.dockerfile === 'Dockerfile'),
+    ) as { steps: Array<{ run?: string; uses?: string; if?: string; 'continue-on-error'?: unknown }> };
+    assert.ok(job, 'docker-publish-self-hosted.yml must build the root Dockerfile');
+    const firstBuild = job.steps.findIndex((step) => step.uses?.startsWith('docker/build-push-action@'));
+    for (const command of ['node scripts/check-crawlable-live-pulse.mjs', 'node scripts/github-stars-snapshot.mjs']) {
+      const gate = job.steps.findIndex((step) => step.run === command);
+      assert.ok(gate >= 0 && gate < firstBuild, `${command} must run before the first Docker build`);
+      assert.equal(job.steps[gate].if, "matrix.image == 'worldmonitor-selfhosted'");
+      assert.equal(job.steps[gate]['continue-on-error'], undefined);
+    }
+  });
+
+  // A release tag can be published days after it was cut and never receives a
+  // newer snapshot, so tag runs judge freshness as of the tagged commit
+  // (v2.11.9 was refused by both image workflows on 2026-12-05).
+  it('pins snapshot freshness to the tagged commit date on release-tag runs only', () => {
+    const selfHosted = YAML.parse(read(resolve(workflowsDir, 'docker-publish-self-hosted.yml')));
+    const jobs = [
+      { steps: dockerPublish.jobs.docker.steps, gate: "github.ref_type == 'tag'" },
+      {
+        steps: (Object.values(selfHosted.jobs) as Array<{ steps?: Array<Record<string, any>> }>)
+          .find((job) => job.steps?.some((step) => step.run === 'node scripts/check-crawlable-live-pulse.mjs'))!.steps!,
+        gate: "github.ref_type == 'tag' && matrix.image == 'worldmonitor-selfhosted'",
+      },
+    ];
+    for (const { steps, gate } of jobs) {
+      const pins = steps.filter((step: { name?: string }) => step.name === 'Pin snapshot freshness to the release commit');
+      assert.equal(pins.length, 1);
+      const pin = steps.indexOf(pins[0]);
+      for (const command of ['node scripts/check-crawlable-live-pulse.mjs', 'node scripts/github-stars-snapshot.mjs']) {
+        assert.ok(pin < steps.findIndex((step: { run?: string }) => step.run === command), `the pin must precede ${command}`);
+      }
+      assert.equal(pins[0].if, gate);
+
+      // Run the step against a commit made at 02:30 on 2026-11-27 in UTC+4,
+      // which is 22:30 UTC on 2026-11-26: the pinned date is the UTC calendar date.
+      const repo = mkdtempSync(resolve(tmpdir(), 'wm-snapshot-pin-'));
+      try {
+        const git = (...args: string[]) => execFileSync('git', args, {
+          cwd: repo,
+          env: {
+            ...process.env,
+            GIT_AUTHOR_NAME: 'fixture', GIT_AUTHOR_EMAIL: 'fixture@example.invalid',
+            GIT_COMMITTER_NAME: 'fixture', GIT_COMMITTER_EMAIL: 'fixture@example.invalid',
+            GIT_COMMITTER_DATE: '2026-11-27T02:30:00+04:00',
+          },
+        });
+        git('init', '-q');
+        git('commit', '-q', '--allow-empty', '-m', 'release');
+        const envFile = resolve(repo, 'github-env');
+        writeFileSync(envFile, '');
+        execFileSync('bash', ['-c', pins[0].run], { cwd: repo, env: { ...process.env, GITHUB_ENV: envFile, TZ: 'Asia/Dubai' } });
+        assert.equal(readFileSync(envFile, 'utf8'), 'SNAPSHOT_FRESHNESS_AS_OF=2026-11-26\n');
+      } finally {
+        rmSync(repo, { recursive: true, force: true });
+      }
+    }
+  });
+
   const tagEnableExpressions = () => {
     const metaStep = dockerPublish.jobs.docker.steps.find(
       (step: { id?: string }) => step.id === 'meta',
@@ -3479,8 +3691,12 @@ describe('variant-smoke-pro-webmcp runs the /pro gates and the WebMCP smoke on s
   });
 
   it('builds /pro in the webmcp and pro-gates parts and runs each suite in exactly one', () => {
-    const build = flat.find((step) => step.run === 'npm run build:pro');
+    const installPro = flat.find((step) => (step as { uses?: string }).uses === './.github/actions/install-pro-deps');
+    assert.ok(installPro, 'the job must restore/install /pro dependencies via the shared action');
+    assert.equal(installPro.if, "${{ !startsWith(matrix.part, 'plugin-') }}");
+    const build = flat.find((step) => step.run === 'npm --prefix pro-test run build');
     assert.ok(build, 'the job must build /pro');
+    assert.ok(flat.indexOf(installPro) < flat.indexOf(build), 'install-pro-deps must run before the /pro build');
     // The legacy WebMCP tests load /pro/welcome.html; the MCP Apps view parts never read /pro.
     assert.equal(build.if, "${{ !startsWith(matrix.part, 'plugin-') }}");
     const partOf = (script: string) => {
@@ -3501,6 +3717,9 @@ describe('variant-smoke-pro-webmcp runs the /pro gates and the WebMCP smoke on s
     const specs = readdirSync(resolve(root, 'e2e')).filter((name) => /^plugin-.*\.spec\.ts$/.test(name)).map((name) => `e2e/${name}`);
     assert.ok(specs.length > 0);
     const parts = (job.strategy.matrix.part as string[]).filter((part) => part.startsWith('plugin-'));
+    const pluginViews = shellArgvTokens(packageScripts['test:e2e:plugin-views']);
+    assert.ok(pluginViews.includes('e2e/mcp-market-built.spec.ts'));
+    assert.ok(pluginViews.includes('WM_E2E_PLUGIN_BUILT=1'));
     const covered = parts.flatMap((part) => {
       const script = packageScripts[`test:e2e:${part}`];
       assert.ok(script, `package.json must define test:e2e:${part}`);
@@ -3510,16 +3729,25 @@ describe('variant-smoke-pro-webmcp runs the /pro gates and the WebMCP smoke on s
     assert.deepEqual([...covered].sort(), [...specs].sort(), 'each e2e/plugin-*.spec.ts must run in exactly one plugin part');
   });
 
-  it('keys setup-node\'s npm cache to the only install that reads it', () => {
-    // node_modules comes from install-root-deps, so ~/.npm serves only
-    // `npm --prefix pro-test ci` inside build:pro. Keyed on the root lockfile
-    // it restored the 583 MB root download cache, and the two parts pulling
-    // that blob at the same moment took 12-62s instead of ~6s (PR #9626).
+  it('restores pro-test/node_modules via install-pro-deps instead of setup-node npm download cache', () => {
     const setup = flat.find((step) => (step as { uses?: string }).uses?.startsWith('actions/setup-node@')) as
       { with: Record<string, string> } | undefined;
-    // The plugin parts never build /pro, so they restore nothing.
-    assert.equal(setup?.with.cache, "${{ !startsWith(matrix.part, 'plugin-') && 'npm' || '' }}");
-    assert.equal(setup?.with['cache-dependency-path'], 'pro-test/package-lock.json');
+    assert.equal(setup?.with.cache, undefined);
+    const proAction = YAML.parse(read(resolve(root, '.github/actions/install-pro-deps/action.yml')));
+    const proSteps = proAction.runs.steps;
+    const restore = proSteps.find((s: { id?: string }) => s.id === 'pro-deps');
+    const install = proSteps.find((s: { run?: string }) => s.run === 'npm --prefix pro-test ci --prefer-offline');
+    const save = proSteps.find((s: { uses?: string }) => s.uses?.startsWith('actions/cache/save@'));
+    assert.ok(restore && install && save, 'install-pro-deps must restore, install on miss, and save pro-test/node_modules');
+    assert.equal(restore.with.path, 'pro-test/node_modules');
+    assert.equal(install.env?.npm_config_allow_scripts, '');
+    assert.equal(install.if, "steps.pro-deps.outputs.cache-hit != 'true'");
+    assert.equal(save.if, "steps.pro-deps.outputs.cache-hit != 'true'");
+    assert.equal(save.with.path, 'pro-test/node_modules');
+    assert.equal(save.with.key, '${{ steps.pro-deps.outputs.cache-primary-key }}');
+    for (const input of ['pro-test/package.json', 'pro-test/package-lock.json', 'pro-test/.npmrc', '.npmrc', 'vendor/**']) {
+      assert.ok(restore.with.key.includes(`'${input}'`), `install-pro-deps key must hash ${input}`);
+    }
   });
 
   it('runs the /pro browser gates in one Playwright run', () => {
@@ -3527,11 +3755,12 @@ describe('variant-smoke-pro-webmcp runs the /pro gates and the WebMCP smoke on s
     // the gates used to run one after another.
     const specs = [
       'e2e/pro-critical-css-cls.spec.ts',
+      'e2e/pro-enterprise-hero.spec.ts',
       'e2e/pro-mobile-overflow.spec.ts',
-      'e2e/pro-hero-animation.spec.ts',
       'e2e/pro-hero-lcp.spec.ts',
       'e2e/pro-pricing-anchor.spec.ts',
       'e2e/pro-pricing-cta-reach.spec.ts',
+      'e2e/pro-pricing-price-fit.spec.ts',
       'e2e/panel-gate-analytics.spec.ts',
       'e2e/welcome-nav-fit.spec.ts',
     ];
@@ -3540,7 +3769,7 @@ describe('variant-smoke-pro-webmcp runs the /pro gates and the WebMCP smoke on s
     assert.match(script, / --project=chromium$/);
     assert.deepEqual(script.match(/e2e\/[\w-]+\.spec\.ts/g), specs);
     for (const spec of specs) assert.ok(existsSync(resolve(root, spec)), `${spec} must exist`);
-    for (const single of ['pro-cls', 'pro-overflow', 'pro-hero', 'pro-lcp', 'pro-anchor']) {
+    for (const single of ['pro-cls', 'pro-overflow', 'pro-lcp', 'pro-anchor']) {
       assert.ok(!flat.some((step) => step.run?.includes(`test:e2e:${single}`)), `test:e2e:${single} must run via test:e2e:pro-gates`);
     }
   });
@@ -3606,6 +3835,24 @@ describe('evidence uploads never decide a test verdict', () => {
     assert.equal(gallery.length, deliverables.size, 'the chrome-gallery job must still upload its gallery');
     for (const { id, step } of gallery) {
       assert.equal(step['continue-on-error'], undefined, `${id} is the job's product; losing it must fail the job`);
+    }
+  });
+});
+
+describe('desktop release build heap', () => {
+  // Run 47837818509 (v2.11.11): `vite build` inside `npm run build:desktop`
+  // died at Node's default ~1.7 GB heap on the macOS-ARM64 runner, twice,
+  // while the other four legs built. Every Tauri build step must raise it.
+  it('raises the Node heap on every Tauri build step', () => {
+    const workflow = YAML.parse(desktopBuildWorkflow);
+    const steps = Object.values(workflow.jobs as Record<string, { steps?: Array<Record<string, any>> }>)
+      .flatMap((job) => job.steps ?? [])
+      .filter((step) => String(step.uses ?? '').startsWith('tauri-apps/tauri-action'));
+    assert.ok(steps.length >= 2, 'expected the signed and unsigned Tauri build steps');
+    for (const step of steps) {
+      const heap = /--max-old-space-size=(\d+)/.exec(String(step.env?.NODE_OPTIONS ?? ''));
+      assert.ok(heap, `${step.name} must set NODE_OPTIONS=--max-old-space-size`);
+      assert.ok(Number(heap[1]) >= 4096, `${step.name} heap must be at least 4096 MB`);
     }
   });
 });

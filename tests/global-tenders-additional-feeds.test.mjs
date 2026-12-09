@@ -54,6 +54,26 @@ test('Kenya requests one active page without 429 retries and drops staff and bid
   assert.doesNotMatch(JSON.stringify(result), /private-/);
 });
 
+// The portal sorts active tenders by soonest close. Keeping its first page
+// kept only notices that closed within a day, so a single 429 left the
+// three-day last-good retention with nothing to serve (2026-12-01 incident).
+test('Kenya keeps the most recently published notices, not the soonest to close', async () => {
+  let request;
+  const notice = (id, published, close) => ({ id, title: `Tender ${id}`, status_id: 1, terminated: 0, published: 1,
+    published_at: published, close_at: close, pe: { name: 'Public agency' } });
+  const closingSoon = Array.from({ length: 150 }, (_, i) => notice(i + 1, '2026-10-01 00:00:00', '2026-11-03 10:00:00'));
+  const recent = Array.from({ length: 50 }, (_, i) => notice(1000 + i, `2026-11-0${1 + (i % 2)} 00:00:00`, '2026-11-30 10:00:00'));
+  const result = await fetchKenya({ now: NOW, fetchJsonFn: async (url) => {
+    request = new URL(url);
+    return { data: [...closingSoon, ...recent] };
+  } });
+  assert.ok(Number(request.searchParams.get('perpage')) >= 500, 'requests every active notice in one page');
+  assert.equal(result.records.length, 100);
+  const kept = new Set(result.records.map((record) => record.sourceNoticeId));
+  for (const { id } of recent) assert.ok(kept.has(String(id)), `recent notice ${id} kept`);
+  assert.equal(result.records.filter((record) => record.deadline.startsWith('2026-11-30')).length, 50);
+});
+
 test('South Africa reads OCDS and excludes expired and cancelled notices', async () => {
   const result = await fetchSouthAfrica({ now: NOW, fetchJsonFn: async () => ({ releases: [
     release(), release({ ocid: 'cancelled', tender: { ...release().tender, status: 'cancelled' } }),
@@ -134,6 +154,52 @@ test('Chile follows only the fixed official detail API and rejects incomplete de
   assert.equal(result.records[0].countryCode, 'CL');
   await assert.rejects(fetchChile({ now: NOW, fetchJsonFn: async (url) => String(url).includes('listaOCDS')
     ? { data: [{ ocid: 'ocds-70d2nz-123-LE26' }] } : { error: 'changed' } }), /releases/);
+});
+
+test('Chile reports the Mercado Público error envelope instead of a missing-data parse failure', async () => {
+  const envelope = { status: 500, detail: 'Unable to connect to the remote server   at ChileCompra.OCDS.Dato.ListadoDescarga.Obtener(String añoMes) in D:\\a\\1\\s\\ListadoDescarga.cs:line 0' };
+  await assert.rejects(fetchChile({ now: NOW, fetchJsonFn: async () => envelope }), (error) => {
+    assert.equal(error.message, 'Mercado Público returned status 500: Unable to connect to the remote server');
+    assert.equal(error.status, 500);
+    return true;
+  });
+  await assert.rejects(fetchChile({ now: NOW, fetchJsonFn: async (url) => String(url).includes('listaOCDS')
+    ? { data: [{ ocid: 'ocds-70d2nz-123-LE26' }] } : { status: 404, detail: 'No se encontraron resultados.' } }),
+  /Mercado Público returned status 404: No se encontraron resultados\./);
+});
+
+test('Chile reads the previous month while the new month has no listing yet', async () => {
+  // Observed 2026-12-01 to 12-04: the December listing answered the 404
+  // envelope while November listed 5,751 releases.
+  const empty = { status: 404, detail: 'No se encontraron resultados.' };
+  const listed = (calls, months) => async (url) => {
+    calls.push(String(url));
+    if (String(url).includes('listaOCDS')) {
+      const month = String(url).match(/listaOCDSAgnoMes\/(\d{4}\/\d{1,2})\//)[1];
+      return months.includes(month) ? { data: [{ ocid: 'ocds-70d2nz-123-LE26' }] } : empty;
+    }
+    return { releases: [release({ tender: { ...release().tender, id: '123-LE26', tenderPeriod: { endDate: '2027-02-01T12:00:00Z' } } })] };
+  };
+  const december = [];
+  const result = await fetchChile({ now: Date.parse('2026-12-03T12:00:00Z'), fetchJsonFn: listed(december, ['2026/11']) });
+  assert.deepEqual(december.slice(0, 2).map(u => u.match(/listaOCDSAgnoMes\/(\d{4}\/\d{1,2})\//)[1]), ['2026/12', '2026/11']);
+  assert.equal(result.records.length, 1);
+  const january = [];
+  await fetchChile({ now: Date.parse('2027-01-02T12:00:00Z'), fetchJsonFn: listed(january, ['2026/12']) });
+  assert.deepEqual(january.slice(0, 2).map(u => u.match(/listaOCDSAgnoMes\/(\d{4}\/\d{1,2})\//)[1]), ['2027/1', '2026/12']);
+  // A listing that is current is read alone.
+  const current = [];
+  await fetchChile({ now: Date.parse('2026-12-20T12:00:00Z'), fetchJsonFn: listed(current, ['2026/12', '2026/11']) });
+  assert.equal(current.filter(u => u.includes('listaOCDS')).length, 1);
+  // Two empty months are a real failure, and other listing errors never fall back.
+  await assert.rejects(fetchChile({ now: Date.parse('2026-12-03T12:00:00Z'), fetchJsonFn: listed([], []) }),
+    /Mercado Público returned status 404/);
+  const failed = [];
+  await assert.rejects(fetchChile({ now: Date.parse('2026-12-03T12:00:00Z'), fetchJsonFn: async (url) => {
+    failed.push(String(url));
+    return { status: 500, detail: 'Unable to connect to the remote server' };
+  } }), /status 500/);
+  assert.equal(failed.length, 1);
 });
 
 test('Brazil reads active proposals across modalities and builds an official PNCP link', async () => {

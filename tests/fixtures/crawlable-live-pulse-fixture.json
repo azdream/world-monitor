@@ -6845,7 +6845,14 @@
       "baselineTo": null,
       "weekMovement": "-14.3% vs prior week",
       "partial": true,
-      "asOf": "2026-01-15T08:18:47.749Z"
+      "asOf": "2026-01-15T08:18:47.749Z",
+      "liveMonitor": {
+        "in24h": 13,
+        "out24h": 11,
+        "oil7d": 0.5,
+        "bypass7d": 4.66,
+        "darkOut": 10
+      }
     },
     "bab_el_mandeb": {
       "disruptionScore": "40",
@@ -8177,6 +8184,30 @@
           "referencePeriod": "2025-12-07",
           "updatedAt": "2026-01-15T02:47:56.374Z"
         }
+      ]
+    }
+  },
+  "crisisMaps": {
+    "ukraine-war": {
+      "source": "UCDP Georeferenced Event Dataset (candidate release)",
+      "candidateVersion": "25.0.12",
+      "windowStart": "2025-12-02",
+      "windowEnd": "2025-12-31",
+      "eventCount": 2,
+      "deaths": 7,
+      "events": [
+        [
+          48.5,
+          37.5,
+          5,
+          "state"
+        ],
+        [
+          50.4,
+          30.5,
+          2,
+          "one-sided"
+        ]
       ]
     }
   },

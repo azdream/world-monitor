@@ -1,7 +1,7 @@
 import * as z from 'zod';
 import { COUNTRY_SIGNAL_BYTES, countrySignalResponseSchema, countrySignalOutcomeSchema } from '../../../shared/country-signal-observations';
 import { RAW_SIGNAL_READS, RAW_SIGNAL_FAMILIES, RAW_SIGNAL_BODY_BYTES, RAW_SIGNAL_ENVELOPE_BYTES, failedRawSignal, validateRawSignal, assembleRawSignals, type RawSignalsValue } from '../../../shared/country-raw-signals';
-import { COUNTRY_READERS, countryReaderSchema, countryViewSchema, panelAdmissionSchema, type CountryReader } from '../../../shared/country-brief-host';
+import { COUNTRY_READERS, countryPickerViewSchema, countryReaderSchema, countryViewSchema, panelAdmissionSchema, type CountryReader } from '../../../shared/country-brief-host';
 import { BRIEF_TOPICS } from '../../../shared/country-brief-sections';
 import { resolveCountryArg } from '../_country-args';
 import { normalizeFoodStocksCommodity } from '../../../server/worldmonitor/resilience/v1/_food-stocks-query';
@@ -15,8 +15,12 @@ import { describedPanelReceipt } from './news-dashboard';
 
 const COUNTRY_SECTION_BUDGET_BYTES = 524288;
 
-function countryViewArguments(params: Record<string, unknown>) {
-  const parsed = countryViewSchema.safeParse(Object.fromEntries(Object.entries(params).filter(([key]) => key !== 'jmespath')));
+function countryViewArguments(params: Record<string, unknown>): { countryCode?: string; topic: string } {
+  const args = Object.fromEntries(Object.entries(params).filter(([key]) => key !== 'jmespath'));
+  // No country: the view opens on its country picker. A refresh still needs a country.
+  const picker = countryPickerViewSchema.safeParse(args);
+  if (picker.success) return { topic: picker.data.topic };
+  const parsed = countryViewSchema.safeParse(args);
   const countryCode = parsed.success ? resolveCountryArg(parsed.data.country_code) : null;
   if (!parsed.success || !countryCode) throw new RpcValidationError('open_country_brief', [{ field: 'country_code', description: 'Supply a recognized country and topic.' }]);
   return { countryCode, topic: parsed.data.topic };
@@ -66,6 +70,7 @@ const COUNTRY_SECTION_DOCS: Record<CountryReader, { summary: string; args: Recor
   debt: { summary: 'National debt levels for every country.', args: {} },
   flows: { summary: 'UN COMTRADE trade flows reported by one country, optionally narrowed to one commodity or to anomalies.', args: { reporter_code: `Reporting ${M49.charAt(0).toLowerCase()}${M49.slice(1)}`, cmd_code: 'HS commodity code (chapter, heading or subheading) to narrow to; empty for every commodity.', anomalies_only: '"true" keeps only flows flagged as anomalous; "false" returns every flow.' } },
   tariffs: { summary: 'Applied tariff trend series for one reporting country.', args: { reporting_country: `Importing ${M49.charAt(0).toLowerCase()}${M49.slice(1)}`, product_sector: 'WITS product group to narrow to, such as "84-85_MachElec"; empty for all products.', years: 'Number of most recent years of history to return.', partner_country: 'Exporting partner as a UN M49 numeric code; empty for all partners.' } },
+  monthlyTrade: { summary: 'Malaysia\'s official monthly exports and imports by SITC section (DOSM) from January 1990, in whole MYR, with value and volume indices.', args: { country: 'Malaysia ("MY") only.', months: 'Months back from the newest published month; default 60, maximum 240.' } },
   products: { summary: 'The country\'s supply-chain product profile, optionally narrowed to one HS heading.', args: { iso2: ISO2, hs4: 'HS heading (4 digits) to narrow to one product group; omit for the full profile.' } },
   commodities: { summary: 'Commodity supply vulnerabilities for the country.', args: { iso2: ISO2 } },
   exposure: { summary: 'Chokepoint exposure index for one country and HS chapter.', args: { iso2: ISO2, hs2: HS2 } },
@@ -162,29 +167,33 @@ export const COUNTRY_VIEW_TOOLS: ToolDef[] = [{
   name: 'open_country_brief',
   title: 'Open the interactive country brief view',
   _subscriptionOnly: true,
-  description: 'Open the interactive WorldMonitor country brief for one country and return {countryCode, topic, panelRequest}; the host renders the embedded view, which then loads its assessment, source evidence, resilience, security, economy, resources and society sections progressively over the authenticated connection. The tool itself returns only the resolved country and topic: no assessment text, scores or section data reach the caller. topic (default overview) selects which section group the view opens on. Requires a paid plan; weight 2 on API plans. On dedicated paid plans one country request covers the view\'s internal section loads, same-country opens reuse it for five minutes, and refresh with request_id starts a new request. Read-only.',
+  description: 'Open the interactive WorldMonitor country brief for one country and return {countryCode, topic, panelRequest}; the host renders the embedded view, which then loads its assessment, source evidence, resilience, security, economy, resources and society sections progressively over the authenticated connection. The tool itself returns only the resolved country and topic: no assessment text, scores or section data reach the caller. topic (default overview) selects which section group the view opens on. Without country_code the view opens on its country picker, the result carries only topic, and nothing is charged; the user then picks a country in the view. Requires a paid plan; weight 2 on API plans. On dedicated paid plans one country request covers the view\'s internal section loads, same-country opens reuse it for five minutes, and refresh with request_id starts a new request. Read-only.',
   _uiResourceUri: COUNTRY_VIEW_UI_URI,
   _openaiEntrypoints: [{ type: 'global' }, { type: 'thread' }],
+  _antigravityEntrypoints: [
+    { type: 'aux_pane', title: 'WorldMonitor Country Brief' },
+    { type: 'global', title: 'WorldMonitor Country Brief' },
+  ],
   _outputBudgetBytes: 4096,
   _apiPaths: [],
   inputSchema: {
     type: 'object',
     properties: {
-      country_code: { type: 'string', minLength: 2, maxLength: 100, description: 'Country to open, as an ISO alpha-2 or alpha-3 code or a country name, such as "DE", "DEU" or "Germany".' },
+      country_code: { type: 'string', minLength: 2, maxLength: 100, description: 'Country to open, as an ISO alpha-2 or alpha-3 code or a country name, such as "DE", "DEU" or "Germany". Omitted: the view opens on its country picker; refresh and request_id then are not accepted.' },
       topic: { type: 'string', enum: Object.keys(BRIEF_TOPICS), description: 'Section group the view opens on: economy covers economy and trade, resources covers resources and infrastructure, sources lists the source evidence, all shows every group. Omitted: overview.' },
       request_id: { type: 'string', format: 'uuid', description: 'Stable ID for an explicit refresh. Retries with the same ID share one paid admission.' },
       refresh: { type: 'boolean', description: 'Start a new paid panel request and refresh loaded observations. Default false reuses the current same-country request.' },
     },
-    required: ['country_code'],
+    required: [],
   },
   outputSchema: {
     type: 'object',
     properties: {
-      countryCode: { type: 'string', description: 'Resolved country, ISO alpha-2.' },
+      countryCode: { type: 'string', description: 'Resolved country, ISO alpha-2. Absent when the view opened on its country picker.' },
       topic: { type: 'string', enum: Object.keys(BRIEF_TOPICS), description: 'Section group the view opens on.' },
       panelRequest: describedPanelReceipt(panelAdmissionSchema, 'Dedicated paid plans only: the paid country request this open admitted or reused.'),
     },
-    required: ['countryCode', 'topic'],
+    required: ['topic'],
   },
   annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   _validateArgs: countryViewArguments,
@@ -194,7 +203,7 @@ export const COUNTRY_VIEW_TOOLS: ToolDef[] = [{
 }, {
   name: 'get_country_brief_section',
   title: 'Structured country data, one section',
-  description: 'Read one named structured data section for a country, raw values without narrative, and return {state: ready|locked|unavailable, section, value, retrievedAt, reason}. 40 readers selected by section: country facts and risk, energy, reservoirs and maritime, markets, trade, supply chain, resilience and demographics, defense, NO2 activity, China signals, housing and IMF macro, military flights, AIS vessels, the USNI fleet and signalsRaw; each oneOf branch documents one section. Each section takes its own arguments object (key names differ: country_code, countryCode or iso2; numeric M49 codes for trade; HS codes for products) and rejects unknown keys. flights pages 100 rows at a time through cursor. signalsRaw returns attributed earthquake, Internet-outage, travel-advisory and thermal samples and needs a verified same-country paid panel token; every other section works with an ordinary paid credential. Unavailable evidence is unknown, not zero. Requires a paid plan; one downstream read, weight 2 on API plans.',
+  description: 'Read one named structured data section for a country, raw values without narrative, and return {state: ready|locked|unavailable, section, value, retrievedAt, reason}. 41 readers selected by section: country facts and risk, energy, reservoirs and maritime, markets, trade, supply chain, resilience and demographics, defense, NO2 activity, China signals, housing and IMF macro, military flights, AIS vessels, the USNI fleet and signalsRaw; each oneOf branch documents one section. Each section takes its own arguments object (key names differ: country_code, countryCode or iso2; numeric M49 codes for trade; HS codes for products) and rejects unknown keys. flights pages 100 rows at a time through cursor. signalsRaw returns attributed earthquake, Internet-outage, travel-advisory and thermal samples and needs a verified same-country paid panel token; every other section works with an ordinary paid credential. Unavailable evidence is unknown, not zero. Requires a paid plan; one downstream read, weight 2 on API plans.',
   _subscriptionOnly: true,
   _weight: 2,
   _outputBudgetBytes: COUNTRY_SECTION_BUDGET_BYTES,
@@ -356,6 +365,7 @@ export const COUNTRY_VIEW_TOOLS: ToolDef[] = [{
     if (section === 'flights' && (!Array.isArray(value?.flights) || (!value.flights.length && !(parsed.data.arguments?.cursor && value.pagination?.totalCount > 0)))) return { state: 'unavailable', section, reason: 'Flight observations are unavailable or unconfirmed. An empty provider response is not evidence of zero activity.' };
     if (section === 'fleet' && !value?.report) return { state: 'unavailable', section, reason: 'The reported fleet roster is unavailable.' };
     if (section === 'vessels' && (!value?.dataAvailable || !value.snapshot?.status?.connected || !Number.isFinite(value.snapshot.snapshotAt) || value.snapshot.snapshotAt <= 0 || Date.now() - value.snapshot.snapshotAt > 3_600_000 || value.snapshot.snapshotAt > Date.now() + 300_000)) return { state: 'unavailable', section, reason: 'The live AIS snapshot is unavailable or stale.' };
+    if (section === 'monthlyTrade' && !value?.series?.length) return { state: 'unavailable', section, reason: 'No monthly trade data; this is not zero trade.' };
     return { state: 'ready', section, value, retrievedAt };
   },
 }];

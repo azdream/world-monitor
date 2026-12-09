@@ -3,6 +3,9 @@ import { isWebPushConfigured } from '@/config/push';
 import { needsIosInstall, openIosInstallSheet } from '@/services/pwa-install';
 import { openExternalUrl } from '@/services/external-navigation';
 import { escapeHtml } from '@/utils/sanitize';
+import { copyText, dismissSecretCopyFallback } from '@/utils/copy-text';
+
+const NOTIFICATION_SECRET_COPY_OWNER = 'notifications';
 import { renderSVG } from 'uqr';
 import {
   getChannelsData,
@@ -19,7 +22,9 @@ import {
   setQuietHours,
   setDigestSettings,
   setNotificationConfig,
+  saveWatchlistAlertScope,
   IncompatibleDeliveryError,
+  type AlertRule,
   type NotificationChannel,
   type ChannelType,
   type QuietHoursOverride,
@@ -37,18 +42,28 @@ import {
 import { resolveAlertCapabilities } from '../../shared/alert-capabilities';
 import { LANGUAGES, t } from '@/services/i18n';
 import { loadBriefLanguage, saveBriefLanguage } from '@/services/brief-language';
-import { getMarketWatchlistEntries } from '@/services/market-watchlist';
+import {
+  getWatchlistAlertScope,
+  normalizeWatchlistAlertTickers,
+  sameWatchlistAlertTickers,
+} from '@/services/market-watchlist';
 import { SITE_VARIANT } from '@/config/variant';
 import { CHOKEPOINT_REGISTRY } from '@/config/chokepoint-registry';
 import { mountCountryChipPicker, loadFollowedCountriesSafe, type CountryChipPickerHandle } from '@/utils/country-chip-picker';
 import { setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
+import { CLOUD_PREFS_READY_EVENT } from '@/utils/cloud-prefs-events';
+import { cloudPrefsReadyForAccount } from '@/utils/cloud-prefs-sync';
+import { localPrefsBelongToAccount } from '@/utils/sync-keys';
 import {
   ORBITAL_ALERT_SITES_MAX,
   RESERVOIR_ALERT_BELOW_PERCENT_MAX,
   RESERVOIR_ALERT_BELOW_PERCENT_MIN,
   RESERVOIR_ALERT_EVENT_TYPE,
+  INTELLIGENCE_FINDING_EVENT_TYPE,
   RESERVOIR_ALERT_RESERVOIRS_MAX,
   type ReservoirAlertSettings,
+  type RuleEnabledIntent,
+  type RuleSaveResult,
 } from '../../shared/alert-rule-shape';
 
 
@@ -313,7 +328,15 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
   const verificationStatus = signedIn ? getEntitlementVerificationStatus() : 'idle';
   const entitlementsUnavailable = verificationStatus === 'unavailable';
   const entitlementsPending = signedIn && (verificationStatus === 'pending' || entitlementsUnavailable);
-  const caps = resolveAlertCapabilities(signedIn ? (getEntitlementState()?.features ?? null) : null);
+  const entState = signedIn ? getEntitlementState() : null;
+  const trialEndsAt = typeof entState?.digestTrialEndsAt === 'number' ? entState.digestTrialEndsAt : null;
+  const activeDigestTrial = !isPro && trialEndsAt !== null && Date.now() < trialEndsAt;
+  const effectiveFeatures = entState?.features
+    ? (!isPro && trialEndsAt !== null && Date.now() >= trialEndsAt
+        ? { ...entState.features, alertDigestModes: undefined, aiDigestAccess: false, allowUnscopedDigest: false }
+        : entState.features)
+    : null;
+  const caps = resolveAlertCapabilities(effectiveFeatures);
   const preselectCountry = normalizePreselectCountry(host.preselectCountry);
 
   let html = '';
@@ -321,7 +344,9 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
     html += `<div class="wm-pref-group-content wm-notif-tab-content">`;
     if (!isPro && !entitlementsPending) {
       html += `<div class="us-notif-ladder-banner">`;
-      html += `<div class="us-notif-ladder-banner-text">Free plan: critical alerts for up to ${caps.maxCountries} countries over browser push and email. Pro unlocks Slack, Discord, Telegram, Teams and webhooks, all sensitivities, digests and worldwide scope.</div>`;
+      html += `<div class="us-notif-ladder-banner-text">${activeDigestTrial
+        ? `7-day Pro digest trial active: daily AI digest is unlocked alongside critical alerts for up to ${caps.maxCountries} countries.${entState?.digestTrialPausedRealtime === true ? ' Your real-time alerts are paused while the trial digest runs and switch back on when it ends.' : ''} Upgrade to keep digests after the trial and unlock Slack, Discord, Telegram, Teams, webhooks, all sensitivities and worldwide scope.`
+        : `Free plan: critical alerts for up to ${caps.maxCountries} countries over browser push and email. Pro unlocks Slack, Discord, Telegram, Teams and webhooks, all sensitivities, digests and worldwide scope.`}</div>`;
       html += `<button type="button" class="panel-locked-cta us-notif-ladder-cta" data-ladder-upgrade>Upgrade</button>`;
       html += `</div>`;
     }
@@ -344,13 +369,20 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
     attach(container: HTMLElement): () => void {
       const ac = new AbortController();
       const { signal } = ac;
+      const release = (): void => {
+        dismissSecretCopyFallback(NOTIFICATION_SECRET_COPY_OWNER);
+        ac.abort();
+      };
       // Set by renderNotifContent, read by afterRuleSave (#4273). Declared here so
       // a synchronous first content render can never hit its TDZ. Stays true
       // until the conversion's digest write SUCCEEDS, so a failed rule save or
       // digest write leaves it for a later rule save to retry; the in-flight
       // flag keeps concurrent rule saves from double-sending the conversion.
+      let secretCopyGeneration = 0;
       let legacyDigestPending = false;
       let legacyDigestConversionInFlight = false;
+      // Channels whose connect save has not been stored yet (#10976).
+      const pendingConnects = new Set<ChannelType>();
 
       if (!signedIn) {
         const upgradeBtn = container.querySelector<HTMLButtonElement>('#usNotifUpgradeBtn');
@@ -361,7 +393,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             });
           }, { signal });
         }
-        return () => ac.abort();
+        return release;
       }
 
       // #4273: the snapshot is still hydrating, so which ladder to render is
@@ -381,7 +413,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           // same status is a no-op, so 'unavailable' cannot loop.
           if (status === verificationStatus || replacementCleanup !== null || signal.aborted) return;
           offVerification?.();
-          ac.abort();
+          release();
           const next = renderNotificationsSettings(host);
           setTrustedHtml(container, trustedHtml(next.html, 'entitlement verification settled re-render (#4273)'));
           replacementCleanup = next.attach(container);
@@ -393,7 +425,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           signal.addEventListener('abort', offVerification);
         }
         return () => {
-          ac.abort();
+          release();
           if (replacementCleanup) replacementCleanup();
         };
       }
@@ -412,14 +444,22 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
       // reads optionally, and settle the subscription up after it returns —
       // a `const` self-reference would throw a ReferenceError in that replay.
       let offEntitlement: (() => void) | null = null;
+      const rerenderOnCapabilityChange = (reason: string): void => {
+        if (replacementCleanup !== null || signal.aborted) return;
+        offEntitlement?.();
+        release();
+        const next = renderNotificationsSettings(host);
+        setTrustedHtml(container, trustedHtml(next.html, reason));
+        replacementCleanup = next.attach(container);
+      };
       const onEntitlementFlip = (): void => {
         if (replacementCleanup !== null || signal.aborted) return;
-        if ((signedIn && hasTier(1)) === isPro) return;
-        offEntitlement?.();
-        ac.abort();
-        const next = renderNotificationsSettings(host);
-        setTrustedHtml(container, trustedHtml(next.html, 'entitlement flip re-render (#4273)'));
-        replacementCleanup = next.attach(container);
+        const nextIsPro = signedIn && hasTier(1);
+        const nextState = signedIn ? getEntitlementState() : null;
+        const nextTrialEndsAt = typeof nextState?.digestTrialEndsAt === 'number' ? nextState.digestTrialEndsAt : null;
+        const nextActiveTrial = !nextIsPro && nextTrialEndsAt !== null && Date.now() < nextTrialEndsAt;
+        if (nextIsPro === isPro && nextActiveTrial === activeDigestTrial) return;
+        rerenderOnCapabilityChange('entitlement flip re-render (#4273)');
       };
       offEntitlement = onEntitlementChange(onEntitlementFlip);
       if (signal.aborted) {
@@ -429,6 +469,19 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         offEntitlement();
       } else {
         signal.addEventListener('abort', offEntitlement);
+      }
+
+      // Live open-tab expiry: Convex queries do not re-emit when wall-clock time
+      // crosses digestTrialEndsAt, so schedule a bounded timer to lock the UI
+      // immediately when an active trial expires while the settings tab stays open.
+      if (activeDigestTrial && trialEndsAt !== null && !signal.aborted) {
+        const remainingMs = Math.max(0, trialEndsAt - Date.now());
+        if (remainingMs <= 2_147_483_647) {
+          const trialExpiryTimer = setTimeout(() => {
+            rerenderOnCapabilityChange('digest trial expiry re-render (#11548)');
+          }, remainingMs);
+          signal.addEventListener('abort', () => clearTimeout(trialExpiryTimer));
+        }
       }
 
       // Every locked rung routes here — the per-rung CTA is the upsell.
@@ -702,9 +755,9 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
       function renderNotifContent(
         data: Awaited<ReturnType<typeof getChannelsData>>,
         webPushState: WebPushSettingsState,
+        alertRule: AlertRule | null,
       ): string {
         const channelTypes: ChannelType[] = ['telegram', 'email', 'slack', 'discord', 'teams', 'webhook', 'web_push'];
-        const alertRule = data.alertRules?.[0] ?? null;
         const sensitivity = alertRule?.sensitivity ?? 'all';
         legacyDigestPending = DIGEST_CRON_ENABLED && !caps.digestModes.has('daily')
           && alertRule !== null && (alertRule.digestMode ?? 'realtime') !== 'realtime';
@@ -725,7 +778,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         const aiDigestEnabled = alertRule?.aiDigestEnabled ?? true;
         const chokepointAlertsOn = alertRule?.eventTypes?.includes(CHOKEPOINT_DISRUPTION_EVENT_TYPE) ?? false;
         const chokepointScope = alertRule?.chokepoints ?? [];
-        // #4273: watched-site and reservoir alerts are Pro-only; free renders
+        // #4273: watched-site, reservoir and finding alerts are Pro-only; free renders
         // their toggles off and disabled whatever a downgraded row stores.
         const proOnlyLock = isPro ? '' : ' disabled';
         const proOnlyMark = isPro ? '' : ' (Pro)';
@@ -733,6 +786,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         const orbitalChangesOn = isPro && (alertRule?.eventTypes?.includes(ORBITAL_CHANGE_EVENT_TYPE) ?? false);
         const orbitalSites = alertRule?.orbitalSites ?? [];
         const reservoirAlertOn = isPro && (alertRule?.eventTypes?.includes(RESERVOIR_ALERT_EVENT_TYPE) ?? false);
+        const findingAlertsOn = isPro && (alertRule?.eventTypes?.includes(INTELLIGENCE_FINDING_EVENT_TYPE) ?? false);
         const reservoirSettings: ReservoirAlertSettings = alertRule?.reservoirAlert ?? { reservoirs: [] };
 
         const hourOptions = Array.from({ length: 24 }, (_, h) => {
@@ -776,7 +830,10 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         // an upgrade CTA, and a legacy digest-mode row presents as realtime
         // (the write path narrows it on the next save; the relay already
         // delivers it as critical-realtime).
-        const digestLocked = !caps.digestModes.has('daily');
+        const dailyLocked = !caps.digestModes.has('daily');
+        const twiceDailyLocked = !caps.digestModes.has('twice_daily');
+        const weeklyLocked = !caps.digestModes.has('weekly');
+        const digestLocked = dailyLocked;
         const sensitivityLocked = !caps.sensitivities.has('all');
         const scopeRequired = caps.requireCountryScope;
 
@@ -789,9 +846,9 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           ${!DIGEST_CRON_ENABLED ? '<div class="ai-flow-toggle-desc" style="margin-bottom:4px">Digest delivery is not yet active.</div>' : ''}
           <select class="unified-settings-select" id="usDigestMode" aria-label="Delivery mode"${!DIGEST_CRON_ENABLED ? ' disabled' : ''}>
             <option value="realtime"${isRealtime ? ' selected' : ''}>Real-time (immediate)</option>
-            ${DIGEST_CRON_ENABLED ? `<option value="daily"${digestLocked ? ' disabled' : ''}${!digestLocked && digestMode === 'daily' ? ' selected' : ''}>Daily digest${digestLocked ? ' (Pro)' : ''}</option>
-            <option value="twice_daily"${digestLocked ? ' disabled' : ''}${!digestLocked && digestMode === 'twice_daily' ? ' selected' : ''}>Twice daily${digestLocked ? ' (Pro)' : ''}</option>
-            <option value="weekly"${digestLocked ? ' disabled' : ''}${!digestLocked && digestMode === 'weekly' ? ' selected' : ''}>Weekly digest${digestLocked ? ' (Pro)' : ''}</option>` : ''}
+            ${DIGEST_CRON_ENABLED ? `<option value="daily"${dailyLocked ? ' disabled' : ''}${!dailyLocked && digestMode === 'daily' ? ' selected' : ''}>Daily digest${dailyLocked ? ' (Pro)' : ''}</option>
+            <option value="twice_daily"${twiceDailyLocked ? ' disabled' : ''}${!twiceDailyLocked && digestMode === 'twice_daily' ? ' selected' : ''}>Twice daily${twiceDailyLocked ? ' (Pro)' : ''}</option>
+            <option value="weekly"${weeklyLocked ? ' disabled' : ''}${!weeklyLocked && digestMode === 'weekly' ? ' selected' : ''}>Weekly digest${weeklyLocked ? ' (Pro)' : ''}</option>` : ''}
           </select>
           ${digestLocked && DIGEST_CRON_ENABLED ? `<div class="ai-flow-toggle-desc" style="margin-top:4px">Digest delivery is available on Pro. <button type="button" class="us-notif-ch-btn us-notif-ladder-chip" data-ladder-upgrade>Upgrade</button></div>` : ''}
           <!--
@@ -819,6 +876,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
                 <span class="ai-flow-slider"></span>
               </label>
             </div>
+            <div id="usNotifEnabledNote" class="us-notif-ch-sub-warn us-notif-scope-warn" role="status" hidden></div>
             <div class="ai-flow-toggle-row">
               <div class="ai-flow-toggle-label-wrap">
                 <div class="ai-flow-toggle-label">Watchlist story alerts</div>
@@ -873,6 +931,16 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
                 `<button type="button" class="us-notif-country-chip us-notif-country-chip-on" data-orbital-site-id="${escapeHtml(id)}" aria-label="Remove ${escapeHtml(id)}">${escapeHtml(id)} ×</button>`).join('')}</div>
               <input type="search" id="usOrbitalSiteSearch" class="us-notif-country-add-input" list="usOrbitalSiteOptions" placeholder="Add a site by name" aria-label="Add a watched site" autocomplete="off" style="margin-top:6px;width:100%;box-sizing:border-box"${orbitalSites.length >= ORBITAL_ALERT_SITES_MAX ? ' disabled' : ''}>
               <datalist id="usOrbitalSiteOptions"></datalist>
+            </div>
+            <div class="ai-flow-toggle-row">
+              <div class="ai-flow-toggle-label-wrap">
+                <div class="ai-flow-toggle-label">Intelligence findings${proOnlyMark}</div>
+                <div class="ai-flow-toggle-desc">Alert when several kinds of sources report the same story, or coverage of a topic surges, even when no dashboard tab is open. Follows your sensitivity and quiet hours.</div>
+              </div>
+              <label class="ai-flow-switch">
+                <input type="checkbox" id="usFindingAlerts" aria-label="Intelligence findings"${findingAlertsOn ? ' checked' : ''}${proOnlyLock}>
+                <span class="ai-flow-slider"></span>
+              </label>
             </div>
             <div class="ai-flow-toggle-row">
               <div class="ai-flow-toggle-label-wrap">
@@ -1147,8 +1215,121 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         });
       }
 
-      function reloadNotifSection(): void {
+      // Run once the section shows current content: a superseded reload hands
+      // them to the one that renders.
+      const onRenderedQueue: Array<() => void> = [];
+      function runOnRendered(): void {
+        for (const run of onRenderedQueue.splice(0)) run();
+      }
+
+      let watchlistRule: Pick<AlertRule, 'variant' | 'enabled' | 'eventTypes' | 'tickers'> | null = null;
+      // Set by an opt-in until a scope save succeeds, so a failed save is
+      // retried by the next rule save.
+      let watchlistScopeNeedsInitialization = false;
+      let watchlistScopeSaving = false;
+      let watchlistScopeActivation = 0;
+      let watchlistScopeInitRetried = false;
+      // Counts rule saves that set the tickers, such as an opt-out's [].
+      let watchlistRuleTickersRevision = 0;
+      // Rule saves overlap and their replies can arrive out of order, so the
+      // watchlist rule is tracked by the order the saves were sent.
+      const ruleSaveOrder = new WeakMap<Pick<AlertRule, 'eventTypes' | 'tickers'>, number>();
+      let ruleSavesSent = 0;
+      let watchlistRuleSaveOrder = 0;
+      let watchlistScopeClearedOrder = 0;
+      let watchlistScopeActivatedOrder = 0;
+      function noteRuleSave(state: Pick<AlertRule, 'eventTypes' | 'tickers'>): void {
+        ruleSavesSent += 1;
+        ruleSaveOrder.set(state, ruleSavesSent);
+        // An opt-out clears the stored tickers.
+        if (state.tickers?.length === 0) watchlistScopeClearedOrder = ruleSavesSent;
+      }
+      let watchlistScopeReadyWaitUserId: string | null = null;
+      function readAccountWatchlistScope(): ReturnType<typeof getWatchlistAlertScope> | undefined {
+        if (!renderedUserId || getCurrentClerkUser()?.id !== renderedUserId
+          || !localPrefsBelongToAccount(renderedUserId) || !cloudPrefsReadyForAccount(renderedUserId)) return;
+        return getWatchlistAlertScope();
+      }
+
+      // An opt-in can be saved just before this panel closes, so the wait for
+      // the account's preferences outlives the panel. Another account's
+      // readiness ends it.
+      function waitForWatchlistScopeReady(userId: string): void {
+        if (watchlistScopeReadyWaitUserId === userId) return;
+        watchlistScopeReadyWaitUserId = userId;
+        window.addEventListener(CLOUD_PREFS_READY_EVENT, () => {
+          watchlistScopeReadyWaitUserId = null;
+          if (getCurrentClerkUser()?.id === userId) repairWatchlistScope();
+        }, { once: true });
+      }
+
+      function repairWatchlistScope(): void {
+        const initialize = watchlistScopeNeedsInitialization;
+        if (watchlistScopeSaving || (!initialize && signal.aborted) || !renderedUserId || !watchlistRule?.enabled
+          || !watchlistRule.eventTypes?.includes(WATCHLIST_STORY_EVENT_TYPE)) return;
+        const userId = renderedUserId;
+        const scope = readAccountWatchlistScope();
+        if (!scope) {
+          if (initialize && getCurrentClerkUser()?.id === userId) waitForWatchlistScopeReady(userId);
+          return;
+        }
+        const { tickers, customTickers } = scope;
+        const saved = normalizeWatchlistAlertTickers(watchlistRule.tickers);
+        if (initialize) {
+          if (sameWatchlistAlertTickers(tickers, saved)) {
+            watchlistScopeNeedsInitialization = false;
+            return;
+          }
+        } else {
+          const custom = new Set(customTickers);
+          // Empty rules can recover even when custom tickers fill the scope.
+          if (tickers.length === 0 || (saved.length > 0 && (tickers.length === custom.size
+            || saved.length !== custom.size || !saved.every((ticker) => custom.has(ticker))))) return;
+        }
+        watchlistScopeSaving = true;
+        const activation = watchlistScopeActivation;
+        const revision = watchlistRuleTickersRevision;
+        let retry = false;
+        fireForgetSave(saveWatchlistAlertScope({
+          variant: watchlistRule.variant, tickers, expectedWatchlistTickers: saved,
+        }, userId, initialize ? undefined : signal).then((stored) => {
+          // Track the server's scope, including one a skipped compare-and-set
+          // kept, so the next compare-and-set expects what is stored, unless
+          // a rule save (an opt-out's []) has set newer tickers since.
+          if (stored && watchlistRule && revision === watchlistRuleTickersRevision) {
+            watchlistRule = { ...watchlistRule, tickers: stored };
+          }
+          // A re-enable during the save needs its own initialization.
+          if (!initialize || activation !== watchlistScopeActivation) return;
+          if (stored === null || sameWatchlistAlertTickers(stored, tickers)) {
+            watchlistScopeNeedsInitialization = false;
+            watchlistScopeInitRetried = false;
+          } else if (!watchlistScopeInitRetried) {
+            // The stored scope changed after this panel read it. Compare the
+            // current watchlist against it once more.
+            watchlistScopeInitRetried = retry = true;
+          }
+        }).finally(() => {
+          watchlistScopeSaving = false;
+          // An opt-in during this save could not start its own.
+          if (retry || (watchlistScopeNeedsInitialization && activation !== watchlistScopeActivation)) {
+            repairWatchlistScope();
+          }
+        }), 'sync watchlist alert scope');
+      }
+      window.addEventListener(CLOUD_PREFS_READY_EVENT, repairWatchlistScope, { signal });
+
+      // The webhook signing secret is shown once, so a reload the user did not
+      // ask for (keepWebhookSecret) leaves it on screen; Done reloads.
+      function reloadNotifSection(opts: { keepWebhookSecret?: boolean; onRendered?: () => void } = {}): void {
+        if (opts.onRendered) onRenderedQueue.push(opts.onRendered);
+        if (opts.keepWebhookSecret && container.querySelector('#usWebhookSecret')) {
+          runOnRendered();
+          return;
+        }
         const generation = ++notifReloadGeneration;
+        secretCopyGeneration += 1;
+        dismissSecretCopyFallback(NOTIFICATION_SECRET_COPY_OWNER);
         const loadingEl = container.querySelector<HTMLElement>('#usNotifLoading');
         const contentEl = container.querySelector<HTMLElement>('#usNotifContent');
         if (!loadingEl || !contentEl) return;
@@ -1156,15 +1337,25 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         contentEl.style.display = 'none';
         if (signal.aborted) return;
         Promise.all([
-          getChannelsData(undefined, signal),
+          getChannelsData(renderedUserId ?? undefined, signal),
           readWebPushSettingsState(),
         ]).then(([data, webPushState]) => {
           if (signal.aborted || generation !== notifReloadGeneration) return;
+          if (opts.keepWebhookSecret && contentEl.querySelector('#usWebhookSecret')) {
+            requestedWebPushState = null;
+            loadingEl.style.display = 'none';
+            contentEl.style.display = 'block';
+            runOnRendered();
+            return;
+          }
+          const existingRule = data.alertRules?.find((rule) => rule.variant === SITE_VARIANT) ?? null;
           renderedWebPushState = webPushState;
           requestedWebPushState = null;
-          setTrustedHtml(contentEl, trustedHtml(renderNotifContent(data, webPushState), "legacy direct innerHTML migration"));
+          setTrustedHtml(contentEl, trustedHtml(renderNotifContent(data, webPushState, existingRule), "legacy direct innerHTML migration"));
           loadingEl.style.display = 'none';
           contentEl.style.display = 'block';
+          watchlistRule = existingRule;
+          repairWatchlistScope();
           mountOrbitalSitePicker();
           mountReservoirPicker();
           mountBriefLanguage();
@@ -1176,10 +1367,10 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             countryPicker = null;
           }
 
+          runOnRendered();
           const pickerRoot = contentEl.querySelector<HTMLElement>('#usNotifCountryPicker');
           if (!pickerRoot) return;
 
-          const existingRule = data.alertRules?.[0] ?? null;
           const existingCountries = Array.isArray(existingRule?.countries) ? existingRule!.countries! : [];
           // Smart-default ONLY on NEW-rule create — when there's no existing
           // alertRules row at all. If the user already has a row (even with
@@ -1211,8 +1402,10 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           // events only, so the empty state says how to get local alerts.
           const refreshScopeWarn = (): void => {
             const empty = (countryPicker?.getValue().length ?? 0) === 0;
+            const currentMode = contentEl.querySelector<HTMLSelectElement>('#usDigestMode')?.value ?? 'realtime';
+            const unscopedDigestAllowed = caps.allowUnscopedDigest && currentMode !== 'realtime';
             const warn = contentEl.querySelector<HTMLElement>(caps.requireCountryScope ? '#usCountryScopeWarn' : '#usCountryScopeHint');
-            if (warn) warn.hidden = !empty;
+            if (warn) warn.hidden = !empty || (caps.requireCountryScope && unscopedDigestAllowed);
           };
           countryPicker = mountCountryChipPicker(pickerRoot, {
             initial,
@@ -1279,12 +1472,13 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
        */
       function getCurrentAlertRuleFormState(): {
         enabled: boolean;
+        enabledIntent?: RuleEnabledIntent;
         eventTypes: string[];
         sensitivity: 'all' | 'high' | 'critical';
         channels: ChannelType[];
         aiDigestEnabled: boolean | undefined;
         countries: string[] | undefined;
-        tickers: string[];
+        tickers: string[] | undefined;
         chokepoints: string[];
         orbitalSites: string[] | undefined;
         reservoirAlert: ReservoirAlertSettings | undefined;
@@ -1297,6 +1491,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         const orbitalWindowsEl = container.querySelector<HTMLInputElement>('#usOrbitalWindowAlerts');
         const orbitalChangesEl = container.querySelector<HTMLInputElement>('#usOrbitalChangeAlerts');
         const reservoirEl = container.querySelector<HTMLInputElement>('#usReservoirAlerts');
+        const findingEl = container.querySelector<HTMLInputElement>('#usFindingAlerts');
         const connectedChannelTypes = Array.from(
           container.querySelectorAll<HTMLElement>('[data-channel-type]'),
         )
@@ -1330,8 +1525,10 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         const orbitalChangesOn = isPro && (orbitalChangesEl?.checked ?? false);
         // Reservoir level alert: the toggle is the opt-in; OFF clears the reservoir list.
         const reservoirOn = isPro && (reservoirEl?.checked ?? false);
+        const findingsOn = isPro && (findingEl?.checked ?? false);
         const eventTypes = [
           ...(reservoirOn ? [RESERVOIR_ALERT_EVENT_TYPE] : []),
+          ...(findingsOn ? [INTELLIGENCE_FINDING_EVENT_TYPE] : []),
           ...(watchlistOn ? [WATCHLIST_STORY_EVENT_TYPE] : []),
           ...(chokepointOn ? [CHOKEPOINT_DISRUPTION_EVENT_TYPE] : []),
           ...(orbitalWindowsOn ? [ORBITAL_WINDOW_EVENT_TYPE] : []),
@@ -1343,11 +1540,27 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         // while the panel says "alerts are paused". Persist the pause instead:
         // a disabled rule with countries [] passes the gate, and picking a
         // country re-enables because the toggle still reads on.
+        const currentDigestModeEl = container.querySelector<HTMLSelectElement>('#usDigestMode');
+        const unscopedDigestAllowed = caps.allowUnscopedDigest
+          && (currentDigestModeEl?.value ?? 'realtime') !== 'realtime';
         const scopeEmptyOnFreePlan = caps.requireCountryScope
+          && !unscopedDigestAllowed
           && alertRuleCountries !== undefined
           && alertRuleCountries.length === 0;
+        // #10976: an off toggle the user has not set in this render is not a
+        // choice. The server keeps the stored value ("keep"), or switches
+        // alerts on when a connecting channel is the rule's first ("connect"),
+        // so a save sent before the panel shows a switch-on cannot undo it.
+        // The free empty-scope pause stays a stored off, except on a connect,
+        // where the server keeps the rule off and says why.
+        const enabledAsserted = enabledEl !== null && (enabledEl.checked || enabledEl.dataset.userSet !== undefined);
+        const connecting = connectedChannelTypes.some((type) => pendingConnects.has(type));
+        const enabledIntent: RuleEnabledIntent | undefined = enabledAsserted ? undefined
+          : connecting ? 'connect'
+            : scopeEmptyOnFreePlan ? undefined : 'keep';
         return {
           enabled: (enabledEl?.checked ?? false) && !scopeEmptyOnFreePlan,
+          ...(enabledIntent ? { enabledIntent } : {}),
           eventTypes,
           sensitivity: (sensitivityEl?.value ?? 'all') as 'all' | 'high' | 'critical',
           channels: connectedChannelTypes,
@@ -1357,7 +1570,8 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           // opt-out of the AI summary once the account upgrades.
           aiDigestEnabled: caps.aiDigestAccess ? (aiDigestEl?.checked ?? true) : undefined,
           countries: alertRuleCountries,
-          tickers: watchlistOn ? getMarketWatchlistEntries().map((e) => e.symbol) : [],
+          // Clear scope on opt-out. A normal save can race a newer watchlist edit.
+          tickers: !watchlistOn && watchlistRule?.eventTypes?.includes(WATCHLIST_STORY_EVENT_TYPE) ? [] : undefined,
           chokepoints: chokepointOn
             ? Array.from(container.querySelectorAll<HTMLElement>('#usChokepointScope .us-notif-country-chip-on'))
               .map((el) => el.dataset.chokepointId ?? '')
@@ -1481,12 +1695,59 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
       // getCurrentAlertRuleFormState so `countries` flows through every time.
       function saveCurrentAlertRule(opts?: { flush?: boolean }): void {
         const state = getCurrentAlertRuleFormState();
+        noteRuleSave(state);
         // flush: the panel is closing and `signal` is already aborted —
         // passing it would cancel the very request the flush exists to send.
         fireForgetSave(afterRuleSave(saveAlertRules({
           variant: SITE_VARIANT,
           ...state,
-        }, opts?.flush ? undefined : signal), opts?.flush ?? false), 'save alert rules');
+        }, opts?.flush ? undefined : signal), opts?.flush ?? false).then((result) => showRuleSaveResult(result, state)), 'save alert rules');
+      }
+
+      function rememberWatchlistRule(result: Partial<RuleSaveResult>, state: Pick<AlertRule, 'eventTypes' | 'tickers'>): void {
+        if (result.enabled === undefined) return;
+        if (state.tickers !== undefined) watchlistRuleTickersRevision += 1;
+        const order = ruleSaveOrder.get(state) ?? 0;
+        // A later save's reply already set the rule.
+        if (order < watchlistRuleSaveOrder) return;
+        watchlistRuleSaveOrder = order;
+        const wasActive = watchlistRule?.enabled && watchlistRule.eventTypes?.includes(WATCHLIST_STORY_EVENT_TYPE);
+        const isActive = result.enabled && state.eventTypes.includes(WATCHLIST_STORY_EVENT_TYPE);
+        // An opt-out sent before this save cleared the tickers, even when its
+        // reply has not arrived yet.
+        const cleared = watchlistScopeClearedOrder > watchlistScopeActivatedOrder && watchlistScopeClearedOrder < order;
+        watchlistRule = {
+          variant: SITE_VARIANT,
+          enabled: result.enabled,
+          eventTypes: state.eventTypes,
+          tickers: state.tickers ?? (cleared ? [] : watchlistRule?.tickers),
+        };
+        const activated = isActive && (!wasActive || cleared);
+        if (activated) {
+          watchlistScopeActivation += 1;
+          watchlistScopeInitRetried = false;
+          watchlistScopeActivatedOrder = order;
+        }
+        watchlistScopeNeedsInitialization = activated || (isActive && watchlistScopeNeedsInitialization);
+        // An opt-in can finish after a Markets edit or after this panel closes.
+        if (watchlistScopeNeedsInitialization) repairWatchlistScope();
+      }
+
+      // The server decided `enabled` for the rule's first channel (#10976).
+      function showRuleSaveResult(result: Partial<RuleSaveResult>, state: Pick<AlertRule, 'eventTypes' | 'tickers'>): void {
+        rememberWatchlistRule(result, state);
+        if (signal.aborted) return;
+        if (result.firstChannel === 'on') reloadNotifSection({ keepWebhookSecret: true });
+        else if (result.firstChannel === 'held') showEnabledNote(result.reason);
+      }
+
+      function showEnabledNote(reason: RuleSaveResult['reason']): void {
+        const note = container.querySelector<HTMLElement>('#usNotifEnabledNote');
+        if (!note) return;
+        note.textContent = reason?.code === 'ALERT_COUNTRY_SCOPE_REQUIRED'
+          ? 'Alerts are off. Pick a country under Country scope, then switch on Enable notifications.'
+          : `Alerts are off. ${reason?.message ?? ''}`.trim();
+        note.hidden = false;
       }
 
       reloadNotifSection();
@@ -1509,7 +1770,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           // Coalesce the permission listener and focus fallback without
           // claiming the state as rendered until the reload actually wins.
           requestedWebPushState = state;
-          reloadNotifSection();
+          reloadNotifSection({ keepWebhookSecret: true });
         });
       }
 
@@ -1531,18 +1792,85 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
       // settings there takes focus away and returns it.
       window.addEventListener('focus', resyncWebPushState, { signal });
 
-      function saveRuleWithNewChannel(newChannel: ChannelType): void {
+      // Adds the connected channel to the rule, then reloads the section to
+      // show what the server stored: the first channel switches alerts on
+      // (#10976), and the free plan without a country keeps them off.
+      function saveRuleWithNewChannel(newChannel: ChannelType, opts = { reload: true }): void {
+        // Rule saves read channels off the connected rows. Mark this one now,
+        // or a save made while this one is pending would drop the channel.
+        container.querySelector<HTMLElement>(`[data-channel-type="${newChannel}"]`)?.classList.add('us-notif-ch-on');
+        pendingConnects.add(newChannel);
         const state = getCurrentAlertRuleFormState();
+        noteRuleSave(state);
         // Augment channels with the newly connected one (set semantics).
         const channels = [...new Set([...state.channels, newChannel])];
-        fireForgetSave(afterRuleSave(saveAlertRules({
+        const save = afterRuleSave(saveAlertRules({
           variant: SITE_VARIANT,
           ...state,
           channels,
-        }, signal)), 'save alert rules');
+        }, signal));
+        fireForgetSave(save, 'save alert rules');
+        void save.then((result) => result, () => null).then((result) => {
+          if (result) {
+            pendingConnects.delete(newChannel);
+            rememberWatchlistRule(result, state);
+          }
+          if (signal.aborted) return;
+          const show = (): void => {
+            if (!result) showChannelRuleSaveFailure(newChannel, opts);
+            else if (result.firstChannel === 'held') showEnabledNote(result.reason);
+          };
+          if (opts.reload) reloadNotifSection({ keepWebhookSecret: true, onRendered: show });
+          else show();
+        });
       }
 
+      function showChannelRuleSaveFailure(channel: ChannelType, opts: { reload: boolean }): void {
+        const row = container.querySelector<HTMLElement>(`[data-channel-type="${channel}"]`);
+        if (!row) return;
+        appendNotificationError(row, ' This channel was not added to your alerts.');
+        const retry = document.createElement('button');
+        retry.type = 'button';
+        retry.className = 'us-notif-ch-btn';
+        retry.textContent = 'Try again';
+        retry.addEventListener('click', () => {
+          row.querySelector('.us-notif-error')?.remove();
+          saveRuleWithNewChannel(channel, opts);
+        }, { signal });
+        row.querySelector('.us-notif-error')?.prepend(retry);
+      }
+
+      // A window that starts and ends at the same hour is no window: the
+      // server refuses it (Sentry WORLDMONITOR-16T), so say so here and send
+      // nothing until the hours differ. Turning quiet hours off still saves.
+      const quietHoursSameHour = (): boolean => {
+        const enabled = container.querySelector<HTMLInputElement>('#usQhEnabled')?.checked ?? false;
+        const start = container.querySelector<HTMLSelectElement>('#usQhStart');
+        const end = container.querySelector<HTMLSelectElement>('#usQhEnd');
+        const row = start?.parentElement;
+        const same = enabled && !!start && !!end && start.value === end.value;
+        if (same && row) {
+          appendNotificationError(row, "Choose a different end hour. Quiet hours can't start and end at the same time.");
+          const error = row.querySelector('.us-notif-error');
+          if (error) error.id = 'usQhError';
+        } else {
+          row?.querySelector('.us-notif-error')?.remove();
+        }
+        for (const select of [start, end]) {
+          if (!select) continue;
+          if (same) {
+            select.setAttribute('aria-invalid', 'true');
+            select.setAttribute('aria-describedby', 'usQhError');
+          } else {
+            select.removeAttribute('aria-invalid');
+            select.removeAttribute('aria-describedby');
+          }
+        }
+        return same;
+      };
+
       const sendQuietHoursNow = (flush = false): void => {
+        if (quietHoursSameHour()) return;
         const enabledEl = container.querySelector<HTMLInputElement>('#usQhEnabled');
         const startEl = container.querySelector<HTMLSelectElement>('#usQhStart');
         const endEl = container.querySelector<HTMLSelectElement>('#usQhEnd');
@@ -1561,6 +1889,8 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
 
       const saveQuietHours = () => {
         if (qhDebounceTimer) clearTimeout(qhDebounceTimer);
+        qhDebounceTimer = null;
+        if (quietHoursSameHour()) return;
         qhDebounceTimer = setTimeout(() => {
           qhDebounceTimer = null;
           sendQuietHoursNow();
@@ -1662,13 +1992,26 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           const highOption = sensitivityEl?.querySelector<HTMLOptionElement>('option[value="high"]');
           // Tightened rule: realtime is for Critical only — disable BOTH `all`
           // and `high` options when realtime, only `critical` is allowed.
+          const allLocked = isRt || !caps.sensitivities.has('all');
+          const highLocked = isRt || !caps.sensitivities.has('high');
           if (allOption) {
-            allOption.disabled = isRt;
-            allOption.textContent = isRt ? 'All events (digest only)' : 'All events';
+            allOption.disabled = allLocked;
+            allOption.textContent = !caps.sensitivities.has('all')
+              ? 'All events (Pro)'
+              : isRt ? 'All events (digest only)' : 'All events';
           }
           if (highOption) {
-            highOption.disabled = isRt;
-            highOption.textContent = isRt ? 'High & critical (digest only)' : 'High & critical';
+            highOption.disabled = highLocked;
+            highOption.textContent = !caps.sensitivities.has('high')
+              ? 'High & critical (Pro)'
+              : isRt ? 'High & critical (digest only)' : 'High & critical';
+          }
+          // Refresh the empty-country scope warning when switching between
+          // realtime (country scope required) and daily digest (unscoped trial allowed).
+          const scopeWarnEl = container.querySelector<HTMLElement>('#usCountryScopeWarn');
+          if (scopeWarnEl && caps.requireCountryScope) {
+            const emptyScope = (countryPicker?.getValue().length ?? 0) === 0;
+            scopeWarnEl.hidden = !emptyScope || (caps.allowUnscopedDigest && !isRt);
           }
           // The sensitivity hint only applies in realtime mode (where non-critical
           // options are disabled); hide it in digest mode.
@@ -1695,14 +2038,15 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             void (async () => {
               try {
                 const state = getCurrentAlertRuleFormState();
-                await setNotificationConfig({
+                noteRuleSave(state);
+                showRuleSaveResult(await setNotificationConfig({
                   variant: SITE_VARIANT,
                   ...state,
                   digestMode: target.value as DigestMode,
                   digestHour: hourEl ? Number(hourEl.value) : 8,
                   digestTimezone: tzEl?.value || detectedTz,
                   ...(snappedSensitivity ? { sensitivity: snappedSensitivity } : {}),
-                }, undefined, flush ? undefined : signal);
+                }, undefined, flush ? undefined : signal), state);
               } catch (err) {
                 if (err instanceof IncompatibleDeliveryError) {
                   const hint = container.querySelector<HTMLElement>('#usSensitivityHint');
@@ -1761,11 +2105,12 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             // reads from the DOM, which has already been updated by the time
             // the debounce fires, but explicit override avoids any race).
             const state = getCurrentAlertRuleFormState();
+            noteRuleSave(state);
             fireForgetSave(afterRuleSave(saveAlertRules({
               variant: SITE_VARIANT,
               ...state,
               aiDigestEnabled: target.checked,
-            }, signal)), 'save alert rules');
+            }, signal)).then((result) => showRuleSaveResult(result, state)), 'save alert rules');
           }, 500);
           return;
         }
@@ -1789,16 +2134,22 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             .some((sel) => container.querySelector<HTMLInputElement>(sel)?.checked);
           container.querySelector<HTMLElement>('#usOrbitalScope')?.toggleAttribute('hidden', !anyOn);
         }
-        if (target.id === 'usNotifEnabled' || target.id === 'usNotifSensitivity' || target.id === 'usWatchlistAlerts' || target.id === 'usChokepointAlerts' || target.id === 'usOrbitalWindowAlerts' || target.id === 'usOrbitalChangeAlerts' || target.id === 'usReservoirAlerts' || target.id === 'usReservoirBelowPercent' || target.id === 'usReservoirSeasonal') {
+        if (target.id === 'usNotifEnabled') {
+          // The user's own choice: every later save in this render asserts it.
+          target.dataset.userSet = '';
+          container.querySelector<HTMLElement>('#usNotifEnabledNote')?.toggleAttribute('hidden', true);
+        }
+        if (target.id === 'usNotifEnabled' || target.id === 'usNotifSensitivity' || target.id === 'usWatchlistAlerts' || target.id === 'usChokepointAlerts' || target.id === 'usOrbitalWindowAlerts' || target.id === 'usOrbitalChangeAlerts' || target.id === 'usReservoirAlerts' || target.id === 'usFindingAlerts' || target.id === 'usReservoirBelowPercent' || target.id === 'usReservoirSeasonal') {
           if (alertRuleDebounceTimer) clearTimeout(alertRuleDebounceTimer);
           alertRuleDebounceTimer = setTimeout(() => {
             alertRuleDebounceTimer = null;
             // Source from the centralized helper so `countries` flows through.
             const state = getCurrentAlertRuleFormState();
+            noteRuleSave(state);
             fireForgetSave(afterRuleSave(saveAlertRules({
               variant: SITE_VARIANT,
               ...state,
-            }, signal)), 'save alert rules');
+            }, signal)).then((result) => showRuleSaveResult(result, state)), 'save alert rules');
           }, 1000);
         }
       }, { signal });
@@ -1850,20 +2201,15 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             btn.textContent = 'Copied!';
             setTimeout(() => { btn.textContent = 'Copy'; }, 2000);
           };
-          const execFallback = () => {
-            const ta = document.createElement('textarea');
-            ta.value = cmd;
-            ta.style.cssText = 'position:fixed;opacity:0;pointer-events:none';
-            document.body.appendChild(ta);
-            ta.select();
-            try { document.execCommand('copy'); markCopied(); } catch { /* ignore */ }
-            document.body.removeChild(ta);
-          };
-          if (navigator.clipboard?.writeText) {
-            navigator.clipboard.writeText(cmd).then(markCopied).catch(execFallback);
-          } else {
-            execFallback();
-          }
+          const generation = secretCopyGeneration;
+          void copyText(cmd, {
+            secret: true,
+            owner: NOTIFICATION_SECRET_COPY_OWNER,
+            retain: () => !signal.aborted && generation === secretCopyGeneration,
+          }).then((copied) => {
+            if (signal.aborted || generation !== secretCopyGeneration || !copied) return;
+            markCopied();
+          });
           return;
         }
 
@@ -1923,7 +2269,6 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
                 if (tg?.verified) {
                   clearNotifPoll();
                   saveRuleWithNewChannel('telegram');
-                  reloadNotifSection();
                 }
               }).catch(() => {});
             }, 3000);
@@ -1950,7 +2295,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             return;
           }
           setEmailChannel(email, undefined, signal).then(() => {
-            if (!signal.aborted) { saveRuleWithNewChannel('email'); reloadNotifSection(); }
+            if (!signal.aborted) saveRuleWithNewChannel('email');
           }).catch((error: unknown) => {
             if (signal.aborted) return;
             const rowEl = target.closest('.us-notif-ch-row') as HTMLElement | null;
@@ -2017,7 +2362,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           actionsEl.style.minWidth = '0';
           setTrustedHtml(actionsEl, trustedHtml(`
             <div style="display:flex;flex-direction:column;gap:6px;width:100%">
-              <input type="url" id="usTeamsUrl" placeholder="https://….environment.api.powerplatform.com/powerautomate/…" class="unified-settings-input" style="font-size:12px;width:100%" autocomplete="off">
+              <input type="url" id="usTeamsUrl" placeholder="https://….environment.api.powerplatform.com/powerautomate/…" class="us-notif-url-input" autocomplete="off">
               <div class="us-notif-ch-sub us-notif-ch-sub-wrap">In Teams, open the channel's Workflows, choose "Send webhook alerts to a channel", and paste the webhook URL it gives you.</div>
               <div style="display:flex;gap:6px">
                 <button type="button" class="us-notif-ch-btn us-notif-ch-btn-primary" id="usTeamsSave">Save</button>
@@ -2045,7 +2390,6 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           setTeamsChannel(url, signal).then(() => {
             if (signal.aborted) return;
             saveRuleWithNewChannel('teams');
-            reloadNotifSection();
           }).catch((err: unknown) => {
             if (signal.aborted) return;
             urlInput?.classList.add('us-notif-input-error');
@@ -2083,10 +2427,14 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
         if (target.closest('#usConnectWebhook')) {
           const rowEl = target.closest<HTMLElement>('[data-channel-type="webhook"]');
           if (!rowEl) return;
-          setTrustedHtml(rowEl.querySelector('.us-notif-ch-actions')!, trustedHtml(`
+          const actionsEl = rowEl.querySelector<HTMLElement>('.us-notif-ch-actions')!;
+          // Same full-row form as Teams: a narrow actions box clips the placeholder.
+          actionsEl.style.flex = '1 1 100%';
+          actionsEl.style.minWidth = '0';
+          setTrustedHtml(actionsEl, trustedHtml(`
             <div style="display:flex;flex-direction:column;gap:6px;width:100%">
-              <input type="url" id="usWebhookUrl" placeholder="https://hooks.example.com/..." class="unified-settings-input" style="font-size:12px;width:100%">
-              <input type="text" id="usWebhookLabel" placeholder="Label (optional)" class="unified-settings-input" style="font-size:12px;width:100%">
+              <input type="url" id="usWebhookUrl" placeholder="https://hooks.example.com/..." class="us-notif-url-input">
+              <input type="text" id="usWebhookLabel" placeholder="Label (optional)" class="us-notif-url-input">
               <div style="display:flex;gap:6px">
                 <button type="button" class="us-notif-ch-btn us-notif-ch-btn-primary" id="usWebhookSave">Save</button>
                 <button type="button" class="us-notif-ch-btn" id="usWebhookCancel">Cancel</button>
@@ -2114,12 +2462,9 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           }
           setWebhookChannel(url, labelInput?.value?.trim() || undefined, signal).then(({ signingSecret }) => {
             if (signal.aborted) return;
-            saveRuleWithNewChannel('webhook');
             const rowEl = container.querySelector<HTMLElement>('[data-channel-type="webhook"]');
-            if (!signingSecret || !rowEl) { reloadNotifSection(); return; }
-            // Mark the row connected so a rule save made while the secret is
-            // on screen (getCurrentAlertRuleFormState) keeps the webhook.
-            rowEl.classList.add('us-notif-ch-on');
+            saveRuleWithNewChannel('webhook', { reload: !signingSecret || !rowEl });
+            if (!signingSecret || !rowEl) return;
             // The secret is shown once; the server keeps only an encrypted copy.
             setTrustedHtml(rowEl, trustedHtml(`
               <div class="us-notif-ch-icon">${channelIcon('webhook')}</div>
@@ -2144,6 +2489,8 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
           return;
         }
         if (target.closest('#usWebhookSecretDone')) {
+          secretCopyGeneration += 1;
+          dismissSecretCopyFallback(NOTIFICATION_SECRET_COPY_OWNER);
           reloadNotifSection();
           return;
         }
@@ -2185,7 +2532,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
                 return;
               }
               await pushRuntime.subscribeToPush();
-              if (!signal.aborted) { saveRuleWithNewChannel('web_push'); reloadNotifSection(); }
+              if (!signal.aborted) saveRuleWithNewChannel('web_push');
             } catch (err) {
               console.warn('[notif] web_push subscribe failed:', err);
               if (signal.aborted) return;
@@ -2244,14 +2591,12 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
 
       const onMessage = (e: MessageEvent): void => {
         const trustedOrigin = e.origin === window.location.origin ||
-          e.origin === 'https://worldmonitor.app' ||
-          e.origin === 'https://www.worldmonitor.app' ||
-          e.origin.endsWith('.worldmonitor.app');
+          /^https:\/\/(?:(?:www|app|api|tech|finance|commodity|happy|energy)\.)?worldmonitor\.app$/.test(e.origin);
         const fromSlack = slackOAuthPopup !== null && e.source === slackOAuthPopup;
         const fromDiscord = discordOAuthPopup !== null && e.source === discordOAuthPopup;
         if (!trustedOrigin || (!fromSlack && !fromDiscord)) return;
         if (e.data?.type === 'wm:slack_connected') {
-          if (!signal.aborted) { saveRuleWithNewChannel('slack'); reloadNotifSection(); }
+          if (!signal.aborted) saveRuleWithNewChannel('slack');
         } else if (e.data?.type === 'wm:slack_error') {
           const rowEl = container.querySelector<HTMLElement>('[data-channel-type="slack"]');
           if (rowEl) {
@@ -2260,7 +2605,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
             if (btn) btn.textContent = 'Add to Slack';
           }
         } else if (e.data?.type === 'wm:discord_connected') {
-          if (!signal.aborted) { saveRuleWithNewChannel('discord'); reloadNotifSection(); }
+          if (!signal.aborted) saveRuleWithNewChannel('discord');
         } else if (e.data?.type === 'wm:discord_error') {
           const rowEl = container.querySelector<HTMLElement>('[data-channel-type="discord"]');
           if (rowEl) {
@@ -2273,7 +2618,7 @@ export function renderNotificationsSettings(host: NotificationsSettingsHost): No
       window.addEventListener('message', onMessage, { signal });
 
       return () => {
-        ac.abort();
+        release();
         if (replacementCleanup) replacementCleanup();
       };
     },

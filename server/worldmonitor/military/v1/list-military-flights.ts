@@ -286,9 +286,10 @@ function seedToProto(f: SeedFlight): ListMilitaryFlightsResponse['flights'][numb
   if (f.lat == null || f.lon == null) return null;
   const icao = (f.hexCode || f.id || '').toUpperCase();
   if (!icao) return null;
+  const rawCallsign = (f.callsign || '').trim();
   return {
     id: (f.id || icao).trim(),
-    callsign: (f.callsign || '').trim(),
+    callsign: /[A-Za-z0-9]/.test(rawCallsign) ? rawCallsign : '',
     hexCode: icao,
     registration: f.registration || '',
     aircraftType: (AIRCRAFT_TYPE_MAP[f.aircraftType || ''] || 'MILITARY_AIRCRAFT_TYPE_UNKNOWN') as MilitaryAircraftType,
@@ -768,9 +769,10 @@ export async function readMilitaryFlights(
           // every hex lookup silently.
           const hex = icao24.toUpperCase();
 
+          const trimmedCallsign = (callsign || '').trim();
           flights.push({
             id: hex,
-            callsign: (callsign || '').trim(),
+            callsign: /[A-Za-z0-9]/.test(trimmedCallsign) ? trimmedCallsign : '',
             hexCode: hex,
             registration: '',
             aircraftType: (AIRCRAFT_TYPE_MAP[aircraftType] || 'MILITARY_AIRCRAFT_TYPE_UNKNOWN') as MilitaryAircraftType,

@@ -53,11 +53,11 @@
 //      lives in the CDN and is invisible to every in-process test, so the
 //      probe warms the cache with the plain GET first and only then issues
 //      the SSE GET.
-//   6. Retired production aliases (www and the dashboard variants) are a
+//   6. Retired production aliases (the dashboard variants) are a
 //      client-migration surface: ordinary GET/HEAD 308 to apex, transport
 //      POST/SSE/replay 410. They are not additional servers and do not get a
-//      second capability walk. The served alias (api) keeps the transport for
-//      connectors already configured with it; it gets only the connect-time
+//      second capability walk. The served aliases (api, www) keep the transport for
+//      connectors already configured with them; each gets only the connect-time
 //      challenge probe, which must name its own OAuth document.
 //   7. Direct www `/api/mcp-proxy` liveness (OPTIONS 204 + anonymous GET 401).
 //      An apex redirect alone does not prove that function is healthy.
@@ -112,10 +112,10 @@ import { runMcpProxyProbe } from './mcp-proxy-live-smoke.mjs';
 const CANONICAL_ORIGIN = 'https://worldmonitor.app';
 const CANONICAL_MCP = `${CANONICAL_ORIGIN}/mcp`;
 const CANONICAL_LINK_RE = /<https:\/\/worldmonitor\.app\/mcp>;\s*rel="canonical"/i;
-const DEFAULT_ALIAS_LABELS = ['www', 'tech', 'finance', 'commodity', 'happy', 'energy'];
+const DEFAULT_ALIAS_LABELS = ['tech', 'finance', 'commodity', 'happy', 'energy'];
 // Served aliases keep the transport (shared/mcp-host-policy.ts). The smoke
 // checks their connect-time challenge names the alias's own OAuth document.
-const DEFAULT_SERVED_ALIAS_LABELS = ['api'];
+const DEFAULT_SERVED_ALIAS_LABELS = ['api', 'www'];
 
 function csvList(raw) {
   return String(raw ?? '').split(',').map((part) => part.trim()).filter(Boolean);
@@ -158,7 +158,9 @@ if (process.env.MCP_SMOKE_PROXY_HOSTS !== undefined) {
   PROXY_HOSTS = [toOrigin('www')];
 }
 
-const TIMEOUT_MS = 15_000;
+// MCP_SMOKE_REQUEST_TIMEOUT_MS exists for the fixture tests, which cannot wait
+// out the production deadline; createTimedFetch rejects a non-positive value.
+const TIMEOUT_MS = Number(process.env.MCP_SMOKE_REQUEST_TIMEOUT_MS ?? 15_000);
 const TRANSPORT_RETRIES = 1;
 // The workflow job has a 12 minute hard limit. Keep the request walk within
 // ten minutes so normal failure handling can write its report and GitHub can
@@ -244,10 +246,13 @@ function assertRunBudgetFitsRequest() {
 }
 
 // A connection dropped before or during the response (`fetch failed`,
-// `terminated`) is retried once: on the shared GitHub runner egress these
-// blips red the scheduled run about weekly with production healthy. Every
-// attempt is still recorded in the report. A timeout is a HANG and an HTTP
-// status is an answer, so neither is retried.
+// `terminated`) or a request that outlives its deadline is retried once: on
+// the shared GitHub runner egress these blips red the scheduled run about
+// weekly with production healthy, each time on a different check (runs
+// 44122763672, 44173196158, 44213658719, 45436334771, 46836864703). A real
+// hang such as #4937 hangs on every attempt, so the retry still fails it.
+// Every attempt is recorded in the report. An HTTP status is an answer and is
+// never retried.
 async function timedFetch(...args) {
   for (let attempt = 1; ; attempt += 1) {
     assertRunBudgetFitsRequest();
@@ -255,9 +260,11 @@ async function timedFetch(...args) {
       return await requestTimedFetch(...args);
     } catch (err) {
       const record = requests.at(-1);
-      const retryable = record?.outcome === 'transport_error' && record.stage !== 'parse';
+      const retryable = (record?.outcome === 'transport_error' || record?.outcome === 'timeout')
+        && record.stage !== 'parse';
       if (attempt > TRANSPORT_RETRIES || !retryable) throw err;
-      console.log(`  ↻ [${safeUrlLabel(args[0])}] retrying once after a transport error: ${formatSafeError(err)}`);
+      const cause = record.outcome === 'timeout' ? `a ${TIMEOUT_MS}ms timeout` : 'a transport error';
+      console.log(`  ↻ [${safeUrlLabel(args[0])}] retrying once after ${cause}: ${formatSafeError(err)}`);
     }
   }
 }

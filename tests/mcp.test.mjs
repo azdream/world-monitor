@@ -3013,8 +3013,10 @@ describe('api/mcp.ts — PRO MCP Server', () => {
     assert.ok(body.result?.content, 'result.content must be present');
     const payload = JSON.parse(body.result.content[0].text);
     assert.equal(payload.stale, false, 'all 6 metas within their per-key budgets must yield stale=false');
-    // chokepoint-baselines is the oldest valid fetchedAt (60d) → anchors cached_at
-    assert.equal(payload.cached_at, new Date(chokepointBaselinesFetchedAt).toISOString(), 'cached_at reflects oldest valid fetchedAt (chokepoint-baselines)');
+    // chokepoint-baselines (60d) and the PortWatch ref (7d) are reference
+    // tables: they count toward stale but do not set cached_at. The oldest
+    // live seed, portwatch-ports (12h), anchors it.
+    assert.equal(payload.cached_at, new Date(portwatchPortsFetchedAt).toISOString(), 'cached_at reflects the oldest live fetchedAt (portwatch-ports), not the reference tables');
     // Label-walk: trailing non-(v\d+|\d+|stale|sebuf) segment.
     // supply_chain:transit-summaries:v1 → "transit-summaries"
     // supply_chain:chokepoint_transits:v1 → "chokepoint_transits"
@@ -3354,9 +3356,10 @@ describe('api/mcp.ts — PRO MCP Server', () => {
     assert.deepEqual(payload.data['shipping_stress'], shippingStressPayload, 'get_supply_chain_data._cacheKeys must still include supply_chain:shipping_stress:v1');
     assert.deepEqual(payload.data['customs-revenue'], customsRevenuePayload, 'get_supply_chain_data._cacheKeys must still include trade:customs-revenue:v1');
     assert.deepEqual(payload.data['flows'], comtradeFlowsPayload, 'get_supply_chain_data._cacheKeys must still include comtrade:flows:v1');
-    assert.deepEqual(Object.keys(payload.data).sort(), ['customs-revenue', 'flows', 'freight-rates', 'gscpi', 'shipping_stress']);
+    assert.deepEqual(Object.keys(payload.data).sort(), ['customs-revenue', 'flows', 'freight-rates', 'gscpi', 'hormuz_monitor', 'shipping_stress']);
     assert.equal(payload.data['freight-rates'], null, 'missing freight seed remains null');
     assert.equal(payload.data.gscpi, null, 'missing GSCPI seed remains null');
+    assert.equal(payload.data.hormuz_monitor, null, 'missing hormuz_monitor seed remains null');
   });
 
   // --- get_airspace ---
@@ -3650,6 +3653,39 @@ describe('api/mcp.ts — PRO MCP Server', () => {
     const body = await res.json();
     assert.equal(body.error?.code, -32002);
     assert.equal(body.error?.data?.code, 'subscription_lapsed');
+  });
+
+  it('a payment failure during a Pro tool call keeps its terminal code and names the billing portal', async () => {
+    globalThis.fetch = async (url) => {
+      const u = url.toString();
+      if (u.includes('/api/aviation/v1/track-aircraft')) {
+        return new Response(
+          JSON.stringify({ error: 'Payment failed. Update your payment method at https://www.worldmonitor.app/dashboard?billing=portal to restore access.', code: 'payment_failed' }),
+          {
+            status: 403,
+            headers: {
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store',
+              'X-Billing-Verification': 'payment_failed',
+            },
+          },
+        );
+      }
+      return originalFetch(url);
+    };
+
+    const res = await handler(makeReq('POST', {
+      jsonrpc: '2.0', id: 17, method: 'tools/call',
+      params: { name: 'get_airspace', arguments: { country_code: 'DE', type: 'civilian' } },
+    }));
+
+    assert.equal(res.status, 403);
+    assert.equal(res.headers.get('X-Billing-Verification'), 'payment_failed');
+    const body = await res.json();
+    assert.equal(body.error?.code, -32002);
+    assert.equal(body.error?.data?.code, 'payment_failed');
+    assert.equal(body.error?.data?.reason, 'payment-failed');
+    assert.equal(body.error?.data?.upgradeUrl, 'https://www.worldmonitor.app/dashboard?billing=portal');
   });
 
   it('get_airspace type=civilian skips military fetch', async () => {
@@ -4979,6 +5015,17 @@ describe('get_sanctions_data screening contract', () => {
     assert.equal(envelope.data.entities[0].score, 100);
     assert.equal(envelope.stale, false);
     assert.ok(requests.length >= 4);
+    Object.assign(cache['seed-meta:sanctions:entities'], {
+      sourceState: 'error', errorCode: 'URP_INGEST_FAILED', failedSources: ['US-FCC'],
+    });
+    const partial = await mcpHandler(proReq('POST', callBody('get_sanctions_data', {
+      screen: 'Northern Star', min_score: 100,
+    }, 100)), deps);
+    const partialBody = await partial.json();
+    assert.equal(partialBody.error, undefined, JSON.stringify(partialBody));
+    const partialEnvelope = JSON.parse(partialBody.result.content[0].text);
+    assert.equal(partialEnvelope.stale, true);
+    assert.equal(partialEnvelope.data.entities[0].matched_on, 'alias');
     const invalid = await mcpHandler(proReq('POST', callBody('get_sanctions_data', { screen: 'x' }, 101)), deps);
     assert.equal((await invalid.json()).error.code, -32602);
   });

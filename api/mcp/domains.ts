@@ -2,12 +2,13 @@
  * MCP tool domains: the one source for which domain each registry tool
  * belongs to and for the domain list that discovery surfaces quote.
  *
- * Consumed at build time only, by scripts/generate-public-product-facts.mjs,
- * which renders the categories, tags, and per-tool category onto the server
- * card and splices MCP_DOMAIN_SUMMARY into the generated spans of the
- * markdown and JSON discovery files. The live `tools/list` wire shape does
- * not read this module. tests/mcp-domains.test.mjs fails when a registry tool
- * has no category here.
+ * scripts/generate-public-product-facts.mjs renders the categories, tags, and
+ * per-tool category onto the server card and splices MCP_DOMAIN_SUMMARY into
+ * the generated spans of the markdown and JSON discovery files. At runtime the
+ * handler reads only TOOL_CATEGORY_BY_NAME, through api/mcp/server-card-tools.ts,
+ * to rebuild the served card. The live `tools/list` wire shape does not read
+ * this module. tests/mcp-domains.test.mjs fails when a registry tool has no
+ * category here.
  */
 
 export type McpToolCategoryId =
@@ -140,6 +141,14 @@ export const TOOL_CATEGORY_BY_NAME: Readonly<Record<string, McpToolCategoryId>> 
   search_intel_history: 'ai-intelligence',
   get_intel_timeline: 'ai-intelligence',
   get_similar_events: 'ai-intelligence',
+  list_investigations: 'ai-intelligence',
+  get_investigation: 'ai-intelligence',
+  list_zero_day_sensors: 'ai-intelligence',
+  get_sensor_health: 'ai-intelligence',
+  pin_investigation: 'ai-intelligence',
+  subscribe_investigation_tripwire: 'ai-intelligence',
+  unsubscribe_investigation_tripwire: 'ai-intelligence',
+  vote_investigation: 'ai-intelligence',
   // Meta: server utilities and NLP helpers, never quoted as a data domain
   get_sources: 'meta',
   get_mcp_allowance: 'meta',

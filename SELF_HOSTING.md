@@ -82,7 +82,7 @@ could then supply a false forwarded address and evade the per-IP quota.
 
 A self-hosted install has no World Monitor accounts, so signing in with a worldmonitor.app account does not unlock anything. A subscriber unlocks Pro panels with a [desktop key](https://www.worldmonitor.app/docs/api-keys#desktop-keys) instead: a `wm_` key created at [worldmonitor.app](https://www.worldmonitor.app) under **Settings → API Keys** with **Create desktop key**. Pro includes 2 desktop keys and Pro Business includes 3.
 
-Sign-in stays off on the stock image. It needs the frontend built with `VITE_CLERK_PUBLISHABLE_KEY`; the `Dockerfile` takes no Vite build argument and `.dockerignore` excludes `.env*`, so the browser console logs `[clerk] VITE_CLERK_PUBLISHABLE_KEY not set, auth disabled`, and adding the key to `.env` does not change that. A custom build with the key would also need a Convex deployment and its billing webhooks before entitlements work; this guide covers neither. Premium **API** routes and the MCP server need no desktop key: they answer operator keys from `WORLDMONITOR_VALID_KEYS` (see [Using the MCP server](#-using-the-mcp-server)).
+Sign-in stays off on the stock image. It needs the frontend built with `VITE_CLERK_PUBLISHABLE_KEY`; the `Dockerfile` takes no build argument for it and `.dockerignore` excludes `.env*`, so the browser console logs `[clerk] VITE_CLERK_PUBLISHABLE_KEY not set, auth disabled`, and adding the key to `.env` does not change that. A custom build with the key would also need a Convex deployment and its billing webhooks before entitlements work; this guide covers neither. Premium **API** routes and the MCP server need no desktop key: they answer operator keys from `WORLDMONITOR_VALID_KEYS` (see [Using the MCP server](#-using-the-mcp-server)).
 
 - Each browser user enters their own key in the dashboard's Settings. The API sidecar checks it with `https://api.worldmonitor.app/api/desktop-key/status` and stores it in an HttpOnly `wm-desktop-key` cookie scoped to `/api/` for 30 days. Status checks do not extend that; after 30 days the user enters the key again.
 - Pro panels unlock in that browser only after World Monitor confirms the key. Only desktop keys work; an API Starter or API Business key is reported as not a desktop key.
@@ -187,6 +187,7 @@ CLOUDFLARE_API_TOKEN=
 # inside a container, so "localhost" is the container itself. For Ollama on the
 # Docker host use http://host.docker.internal:11434/v1/chat/completions
 # (on Linux, see "Self-Hosted LLM" below for the extra_hosts entry).
+# Set all three: with LLM_MODEL empty the endpoint is skipped.
 LLM_API_URL=
 LLM_API_KEY=
 LLM_MODEL=
@@ -219,6 +220,21 @@ services:
 ```
 
 Without the X or Telegram credentials those panels load but stay empty. `.env.example` lists every variable the code reads.
+
+### OREF history volumes
+
+If you set `OREF_DATA_DIR` on a relay container, mount a directory that the
+container's `node` user (UID 1000, GID 1000) can write to. Before upgrading an
+existing root-owned volume, stop its relay and change the owner of the mounted
+OREF directory and its existing `oref-history.json` and `oref-history.json.tmp`
+files to `1000:1000`. Give the owner read, write, and search access to the
+directory, and read and write access to the two files if they exist. Apply the
+change on the host for a bind mount, or from a one-off root container with the
+same volume mounted. Restart the relay after the change.
+
+The relay checks these permissions at startup when `OREF_DATA_DIR` is set.
+Check that it logs `OREF local persistence` and that the history file updates
+after the next history save.
 
 ### Docker secrets
 
@@ -354,15 +370,20 @@ curl -s -X POST "$UPSTASH_REDIS_REST_URL/pipeline" \
 ```
 
 That single `SADD` is enough for everything served out of Redis — no key
-deletion is required, because suppression happens on read.
+deletion is required, because suppression happens on read. Each server
+instance reuses its last read of the set for up to 10 seconds, so allow that
+long before the item is gone everywhere.
 
 **Two things it does not do**, both of which matter during an incident:
 
 1. **It does not evict shared caches.** `/api/news/v1/list-feed-digest` is
    served with `max-age=60, s-maxage=300` and `CDN-Cache-Control: s-maxage=600`. Once a
    revocation is live the endpoint stops feeding shared caches, but copies
-   already stored survive. **Purge the CDN for that path** if you have one in
-   front of the stack. A purely local Docker stack has no CDN and can skip this.
+   already stored survive. **Wait one minute after the `SADD`, then purge the
+   CDN for that path** if you have one in front of the stack. An instance can
+   keep its old read of the set for 10 seconds, and a digest request can take
+   up to 25 seconds, so a request that started before the revocation can
+   still finish and refill the CDN within that minute. A purely local Docker stack has no CDN and can skip this.
 2. **It does not force a rebuild.** The existing digest keeps being rebuilt on
    its normal ~900s cycle. To rebuild immediately:
 
@@ -375,8 +396,21 @@ deletion is required, because suppression happens on read.
 
    Note the key version is **v1**. Repeat per `<variant>:<lang>` scope you serve.
 
-To lift a revocation, `SREM` the same URL — stored bodies are kept unfiltered on
-purpose, so the item reappears on the next read without waiting for a rebuild.
+To lift a revocation, `SREM` the same URL. Paths that store items unfiltered
+show it again within 10 seconds. A digest built while the URL was revoked left
+the item out, so it returns to the digest only on the next rebuild. To rebuild
+now, wait one minute after the `SREM`, then delete the digest keys as in step 2
+above. The 10-second memo is only part of that wait: a digest build that read
+the set before the `SREM` can take up to 25 seconds and still publish its
+copy without the item, so delete the keys only after any such build is done.
+If a CDN sits in front of the stack, it can still hold a digest without the
+item. Once `/api/news/v1/list-feed-digest` at the origin returns a rebuilt
+digest (its `generatedAt` is later than the key deletion), and at least one
+minute after deleting the keys, purge that CDN path. The rebuilt digest may
+still lack the item if it aged out of its feed or fell below its category cap
+in the meantime. The minute matters because a request that read the old
+digest before the deletion can still finish and refill the CDN. A purely local Docker stack can stop at the
+origin check.
 
 ```bash
 curl -s -X POST "$UPSTASH_REDIS_REST_URL/pipeline" \
@@ -386,8 +420,9 @@ curl -s -X POST "$UPSTASH_REDIS_REST_URL/pipeline" \
 ```
 
 > If the revocation set cannot be read at all (Redis erroring, not merely
-> absent), every serving path fails **closed** — it serves nothing rather than
-> serving content it could not check. A stack with no Redis configured is a
+> absent) and the instance has no successful read from the last 10 seconds,
+> every serving path fails **closed** — it serves nothing rather than serving
+> content it could not check. A stack with no Redis configured is a
 > different case: there is no suppression store to consult, so serving proceeds
 > normally.
 
@@ -404,6 +439,45 @@ curl -s -X POST "$UPSTASH_REDIS_REST_URL/pipeline" \
 > any value you set, so lowering the limit is safe to diagnose. The `redis-rest` service also
 > carries a `mem_limit`, since the proxy buffers each accepted body in full; raise both together
 > if you raise `SRH_MAX_BODY_BYTES`.
+
+## Privacy switches
+
+By default the dashboard loads some resources from other origins in the
+visitor's browser: the Umami analytics script from `abacus.worldmonitor.app`,
+YouTube and HLS news streams in the Live News and Live Webcams panels, and
+country boundary overrides from `maps.worldmonitor.app`. An install on a Tor
+onion address or an isolated network can turn these off. They are Vite build
+settings, so they apply only to an image you build yourself; the published
+images keep the defaults.
+
+| Variable | Default | Effect |
+|---|---|---|
+| `VITE_ANALYTICS_ENABLED` | `true` | `false` never loads the Umami script, and the build removes its tag from the static pages (`/pro`, `/agent` and the generated pages under `public/`). |
+| `VITE_LIVE_MEDIA_PANELS_ENABLED` | `true` | `false` ships Live News and Live Webcams turned off. A visitor can still turn them on in Settings, and a browser that already saved its panel layout keeps it. |
+| `VITE_COUNTRY_OVERRIDES_URL` | `https://maps.worldmonitor.app/country-boundary-overrides.geojson` | `/data/country-boundary-overrides.geojson` serves the copy bundled in the image from your own origin. |
+| `VITE_PMTILES_URL` | unset (OpenFreeMap tiles) | URL of your own PMTiles basemap. |
+
+Put them in `.env` and build: `docker compose up -d --build`. Compose passes
+them to the `Dockerfile` as build arguments. With plain Docker, pass each one
+with `--build-arg`, for example
+`docker build --build-arg VITE_ANALYTICS_ENABLED=false .`.
+
+```bash
+VITE_ANALYTICS_ENABLED=false
+VITE_LIVE_MEDIA_PANELS_ENABLED=false
+VITE_COUNTRY_OVERRIDES_URL=/data/country-boundary-overrides.geojson
+```
+
+The basemap still uses third-party origins. Without `VITE_PMTILES_URL` it loads
+OpenFreeMap or CARTO tiles. With it, tiles come from your URL, but the map
+labels and icons still load from `protomaps.github.io`. Panels and map layers
+a visitor turns on, such as weather radar, can also fetch from their providers.
+
+`VITE_ANALYTICS_ENABLED` is a build setting, so it does not reach the brief
+magazine pages under `/api/brief/`, which the API renders per request with the
+Umami tag. They render only a brief that
+`scripts/seed-digest-notifications.mjs` stored in Redis, and the Compose stack
+does not run that script, so a default self-hosted install serves none.
 
 ## 🔨 Building from Source
 

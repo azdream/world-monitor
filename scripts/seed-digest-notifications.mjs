@@ -26,7 +26,7 @@ import { loadEnvFile } from './_env-file.mjs';
 loadEnvFile(import.meta.url);
 
 const require = createRequire(import.meta.url);
-const DIGEST_DIPLOMACY_DATA = require('../shared/diplomacy-keywords.json');
+const DIGEST_DIPLOMACY_DATA = require('./shared/diplomacy-keywords.json');
 // Watchlist story alerts (#4922 U3): stocks.json feeds the ticker
 // dictionary; loaded via the createRequire JSON pattern this file already
 // uses for diplomacy-keywords.json (avoids the two-sided `with {type:
@@ -52,6 +52,7 @@ const { Resend } = require('resend');
 const { normalizeResendSender } = require('./lib/resend-from.cjs');
 const {
   appendUnsubscribeText,
+  engagementTagsFor,
   injectUnsubscribeFooterHtml,
   listUnsubscribeHeaders,
   unsubscribeUrlFor,
@@ -64,6 +65,7 @@ import {
   deriveNotificationStoryPhase,
 } from '../shared/story-phase.js';
 import { shouldDropOpinionTrack } from './lib/digest-opinion-track-filter.mjs';
+import { runDiscoveryDropsPass } from './lib/discovery-drops.mjs';
 import {
   briefCandidateDue,
   buildBriefOnlyRules,
@@ -84,7 +86,6 @@ import {
   carouselUrlsFrom,
   digestWindowStartMs,
   getDigestScoreMin,
-  isDigestDeliveryTier,
   pickWinningCandidateWithPool,
   readTimeAgeCutoffMs,
   runSynthesisWithFallback,
@@ -97,6 +98,8 @@ import {
   DIGEST_EMAIL_MAX_HTML_BYTES,
   DIGEST_HIGH_LIMIT,
   DIGEST_MEDIUM_LIMIT,
+  evaluateDigestDeliveryAccess,
+  formatTrialDayBannerText,
   renderDigestEmailHtml,
 } from './lib/digest-email-html.mjs';
 import { issueSlotInTz } from '../shared/brief-filter.js';
@@ -112,6 +115,7 @@ import {
   leadGroundsAgainstStory,
 } from './lib/brief-llm.mjs';
 import { parseDigestOnlyUser } from './lib/digest-only-user.mjs';
+import { fetchDigestRules } from './lib/digest-rules-fetch.mjs';
 import {
   resolveNonDueSynthesisReuse,
   DEFAULT_NONDUE_SYNTHESIS_REUSE_MIN,
@@ -135,9 +139,8 @@ import { evaluateCooldown } from './lib/digest-cooldown-decision.mjs';
 import { emitCooldownShadowLog } from './lib/digest-cooldown-shadow-log.mjs';
 import { buildDigestDeliveryPlan } from './lib/digest-delivery-plan.mjs';
 import { selectDigestChannelContent } from './lib/digest-channel-content.mjs';
-import { briefL10nEnvOverrideWarning, briefL10nTarget, briefPipelineErrors, briefSlotIndexCommands, fetchBriefL10nConfig, localizeBrief, readBriefL10nConfig, undoBriefWriteIfErased, writeBriefSlotIndex } from './lib/brief-l10n.mjs';
+import { BRIEF_REDIS_TIMEOUT_MS, briefL10nEnvOverrideWarning, briefL10nTarget, fetchBriefL10nConfig, localizeBrief, readBriefL10nConfig, storeBrief } from './lib/brief-l10n.mjs';
 import { isRtlLanguage } from '../shared/ui-languages.js';
-import { briefLocalizedKey, briefSlotsKey } from '../shared/brief-envelope.js';
 import { briefIntlLocale, briefPlural, briefT, formatBriefDate } from '../shared/brief-strings.js';
 import { truncateForDisplay } from '../shared/brief-text.js';
 import {
@@ -1384,6 +1387,7 @@ async function sendEmail(email, subject, text, html, channel = null, occurrence 
     text: appendUnsubscribeText(text, unsubscribeUrl, label),
     html: injectUnsubscribeFooterHtml(html, unsubscribeUrl, label),
     headers: listUnsubscribeHeaders(unsubscribeUrl),
+    tags: engagementTagsFor(channel, 'brief'),
   };
   // sendResendEmail bounds the call at 10s. A send Resend accepted but answered
   // late reads as a failure, so last-sent stays unwritten and the next tick
@@ -1442,40 +1446,134 @@ async function sendWebhook(userId, webhookEnvelope, stories, aiSummary, webhookS
  * usable number. Callers MUST treat null as "unknown" — never "free"
  * — so a transient relay outage doesn't accidentally clamp legitimate
  * paying users out of paywalled affordances. The digest cron's
- * `isUserPro` treats null as not-Pro and skips the rule until a later
- * run can resolve the tier (fail-closed, see isDigestDeliveryTier).
+ * `getDigestDeliveryAccess` treats null as no access and skips the send
+ * until a later run can resolve the tier (fail-closed), while brief
+ * composition still runs for an unknown tier, as it always has.
  * The followed-country composer clamp uses null → "skip clamp": it only
  * widens a ranking bias, so a transient outage must not demote a
  * paying user's brief.
  */
-async function getUserTier(userId) {
-  const cacheKey = `relay:entitlement:${userId}`;
+const runDigestAccessCache = new Map();
+
+/**
+ * Best-effort Redis cache write kept outside fail-closed try blocks so a
+ * transient Redis SET error never turns a valid entitlement into a denial.
+ */
+async function cacheRelayValue(key, value, ttlSeconds) {
   try {
-    const cached = await upstashRest('GET', cacheKey);
-    if (cached !== null) {
-      const n = Number(cached);
-      if (Number.isFinite(n)) return n;
-    }
-  } catch { /* miss */ }
-  try {
-    const res = await fetch(`${CONVEX_SITE_URL}/relay/entitlement`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${RELAY_SECRET}`, 'User-Agent': 'worldmonitor-digest/1.0' },
-      body: JSON.stringify({ userId }),
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return null; // unknown — caller decides fail-open polarity
-    const { tier } = await res.json();
-    const safeTier = Number.isFinite(tier) ? tier : 0;
-    await upstashRest('SET', cacheKey, String(safeTier), 'EX', String(ENTITLEMENT_CACHE_TTL));
-    return safeTier;
-  } catch {
-    return null;
+    await upstashRest('SET', key, value, 'EX', String(ttlSeconds));
+  } catch (err) {
+    console.warn(`[digest] relay cache SET failed for ${key}:`, err?.message ?? String(err));
   }
 }
 
-async function isUserPro(userId) {
-  return isDigestDeliveryTier(await getUserTier(userId));
+function parseTrialCacheValue(raw) {
+  if (raw === 'none') return { hit: true, digestTrialStartedAt: null, digestTrialEndsAt: null };
+  if (typeof raw !== 'string') return { hit: false, digestTrialStartedAt: null, digestTrialEndsAt: null };
+  try {
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      typeof parsed.startedAt === 'number' &&
+      typeof parsed.endsAt === 'number'
+    ) {
+      return {
+        hit: true,
+        digestTrialStartedAt: parsed.startedAt,
+        digestTrialEndsAt: parsed.endsAt,
+      };
+    }
+  } catch { /* treat malformed cache entry as miss */ }
+  return { hit: false, digestTrialStartedAt: null, digestTrialEndsAt: null };
+}
+
+async function getUserDigestAccessRecord(userId) {
+  if (runDigestAccessCache.has(userId)) {
+    return runDigestAccessCache.get(userId);
+  }
+  const tierKey = `relay:entitlement:${userId}`;
+  const trialKey = `relay:digest-trial:${userId}`;
+  try {
+    const [tierRes, trialRes] = await Promise.allSettled([
+      upstashRest('GET', tierKey),
+      upstashRest('GET', trialKey),
+    ]);
+    const cachedTier = tierRes.status === 'fulfilled' ? tierRes.value : null;
+    const cachedTrial = trialRes.status === 'fulfilled' ? trialRes.value : null;
+    const tierNum = cachedTier !== null ? Number(cachedTier) : NaN;
+    if (Number.isFinite(tierNum) && tierNum >= 1) {
+      const record = {
+        tier: tierNum,
+        digestTrialStartedAt: null,
+        digestTrialEndsAt: null,
+      };
+      runDigestAccessCache.set(userId, record);
+      return record;
+    }
+    const trialParsed = parseTrialCacheValue(cachedTrial);
+    if (Number.isFinite(tierNum) && trialParsed.hit) {
+      const record = {
+        tier: tierNum,
+        digestTrialStartedAt: trialParsed.digestTrialStartedAt,
+        digestTrialEndsAt: trialParsed.digestTrialEndsAt,
+      };
+      runDigestAccessCache.set(userId, record);
+      return record;
+    }
+  } catch { /* cache miss — fall through to Convex */ }
+
+  let record = null;
+  try {
+    const res = await fetch(`${CONVEX_SITE_URL}/relay/entitlement`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${RELAY_SECRET}`,
+        'User-Agent': 'worldmonitor-digest/1.0',
+      },
+      body: JSON.stringify({ userId }),
+      signal: AbortSignal.timeout(5000),
+    });
+    if (!res.ok) return null; // unknown — caller decides fail-open/fail-closed polarity
+    const data = await res.json();
+    const safeTier = Number.isFinite(data?.tier) ? data.tier : 0;
+    const digestTrialStartedAt =
+      typeof data?.digestTrialStartedAt === 'number' && Number.isFinite(data.digestTrialStartedAt)
+        ? data.digestTrialStartedAt
+        : null;
+    const digestTrialEndsAt =
+      typeof data?.digestTrialEndsAt === 'number' && Number.isFinite(data.digestTrialEndsAt)
+        ? data.digestTrialEndsAt
+        : null;
+    record = { tier: safeTier, digestTrialStartedAt, digestTrialEndsAt };
+  } catch {
+    return null;
+  }
+
+  // Keep relay:entitlement:${userId} as a bare numeric tier string because
+  // scripts/notification-relay.cjs parses Number(cached). Trial timestamps
+  // live in relay:digest-trial:${userId} (or explicit "none" sentinel).
+  const trialCachePayload =
+    record.digestTrialStartedAt !== null && record.digestTrialEndsAt !== null
+      ? JSON.stringify({ startedAt: record.digestTrialStartedAt, endsAt: record.digestTrialEndsAt })
+      : 'none';
+  await Promise.all([
+    cacheRelayValue(tierKey, String(record.tier), ENTITLEMENT_CACHE_TTL),
+    cacheRelayValue(trialKey, trialCachePayload, ENTITLEMENT_CACHE_TTL),
+  ]);
+  runDigestAccessCache.set(userId, record);
+  return record;
+}
+
+async function getUserTier(userId) {
+  const record = await getUserDigestAccessRecord(userId);
+  return record ? record.tier : null;
+}
+
+async function getDigestDeliveryAccess(userId, nowMs = Date.now()) {
+  const record = await getUserDigestAccessRecord(userId);
+  return evaluateDigestDeliveryAccess(record, nowMs);
 }
 
 // ── Per-channel body composition ─────────────────────────────────────────────
@@ -1498,7 +1596,11 @@ function teamsDigestLabels(lang) {
   };
 }
 
-function buildChannelBodies(storyLists, aiSummary, magazineUrl, lang = 'en') {
+function buildChannelBodies(storyLists, aiSummary, magazineUrl, lang = 'en', trialDay = null) {
+  const trialPrefixPlain =
+    typeof trialDay === 'number' && trialDay >= 1 && trialDay <= 7
+      ? `Pro Digest — Trial day ${trialDay} of 7\n\n`
+      : '';
   // storyLists: formatDigest output per target. The chat lists are already
   // channel-escaped and carry per-story links, so they are not escaped again.
   const { plain: storyListPlain, telegram, slack, discord } = storyLists;
@@ -1532,14 +1634,14 @@ function buildChannelBodies(storyLists, aiSummary, magazineUrl, lang = 'en') {
     : '';
   if (!aiSummary) {
     return {
-      text: `${storyListPlain}${briefFooterPlain}`,
+      text: `${trialPrefixPlain}${storyListPlain}${briefFooterPlain}`,
       telegramText: `${telegram}${briefFooterTelegram}`,
       slackText: `${slack}${briefFooterSlack}`,
       discordText: `${discord}${briefFooterDiscord}`,
     };
   }
   return {
-    text: `${execCaps}\n\n${aiSummary}\n\n${DIVIDER}\n\n${storyListPlain}${briefFooterPlain}`,
+    text: `${trialPrefixPlain}${execCaps}\n\n${aiSummary}\n\n${DIVIDER}\n\n${storyListPlain}${briefFooterPlain}`,
     telegramText: `<b>${escapeDigestText(execCaps, 'telegram')}</b>\n\n${markdownToTelegramHtml(aiSummary)}\n\n${DIVIDER}\n\n${telegram}${briefFooterTelegram}`,
     slackText: `*${execCaps}*\n\n${markdownToSlackMrkdwn(aiSummary)}\n\n${DIVIDER}\n\n${slack}${briefFooterSlack}`,
     discordText: `**${execCaps}**\n\n${markdownToDiscord(aiSummary)}\n\n${DIVIDER}\n\n${discord}${briefFooterDiscord}`,
@@ -1626,6 +1728,17 @@ async function composeBriefsForRun(rules, nowMs, { deadlineMs } = {}) {
   // lastSentAt for every rule.
   const annotatedByUser = new Map();
   for (const [userId, candidates] of groupEligibleRulesByUser(rules)) {
+    const allBriefOnly = candidates.every((r) => r.briefOnly);
+    if (!allBriefOnly) {
+      // Skip only a KNOWN ineligible account (free, or an ended trial) so an
+      // expired trial's leftover daily rule stops spending LLM compose. An
+      // unknown tier (entitlement outage) still composes, as before the
+      // trial: a transient outage must not cost a paying user their brief.
+      // Wall clock, not the run's nowMs: earlier users' work can carry the
+      // run past a trial's end. nowMs still fixes digest content and slot.
+      const access = await getDigestDeliveryAccess(userId, Date.now());
+      if (!access.eligible && !access.unknown) continue;
+    }
     const annotated = [];
     for (const rule of candidates) {
       // Brief-only rules are never sent, so they have no last-sent record.
@@ -1872,7 +1985,7 @@ async function composeAndStoreBriefForUser(userId, annotated, insightsNumbers, d
       const tier = await getUserTier(userId);
       // tier === null (relay unreachable) → fail-open: skip the clamp,
       // honor the user's full followed list. Same polarity as
-      // isUserPro's fail-open (true = Pro). A transient outage must
+      // brief composition on an unknown tier. A transient outage must
       // not silently demote a paying user's bias.
       const isFree = tier !== null && tier < 1;
       followedCountriesUsed = isFree ? followed.slice(0, FREE_TIER_FOLLOW_LIMIT) : followed;
@@ -2146,73 +2259,34 @@ async function composeAndStoreBriefForUser(userId, annotated, insightsNumbers, d
   // distinct slots so each digest dispatch freezes its own URL.
   const briefTz = winner.rule?.digestTimezone ?? 'UTC';
   const issueSlot = issueSlotInTz(nowMs, briefTz);
-  const key = `brief:${userId}:${issueSlot}`;
-  // The latest-pointer lets readers (dashboard panel, share-url
-  // endpoint) locate the most recent brief without knowing the slot.
-  // One SET per compose is cheap and always current.
-  const latestPointerKey = `brief:latest:${userId}`;
   // synthesizedAt and composedAt ride on the pointer, not the envelope (the
   // renderer rejects unknown envelope keys); the api readers use issueSlot
   // only. synthesizedAt ages reused prose; composedAt (every compose, reused
   // prose included) orders the budgeted default-brief pass.
-  const latestPointerValue = JSON.stringify({ issueSlot, synthesizedAt, composedAt: nowMs });
+  const latestPointer = JSON.stringify({ issueSlot, synthesizedAt, composedAt: nowMs });
   // raw = true pins the bare-key write (#7674): the digest composer publishes
   // the envelopes every api/brief reader resolves raw; see the insights read
   // above for the VERCEL_ENV-leak rationale.
-  // Slot index for account deletion, written before any envelope: if it
-  // cannot be written the compose fails, so no envelope exists that a
-  // deletion could not find.
-  await writeBriefSlotIndex(
-    briefSlotIndexCommands(briefSlotsKey(userId), issueSlot, Date.now(), BRIEF_TTL_SECONDS),
-    (commands) => redisPipeline(commands, 5_000, true),
-  );
-  const briefCommands = [
-    ['SETEX', key, String(BRIEF_TTL_SECONDS), JSON.stringify(finalEnvelope)],
-    ['SETEX', latestPointerKey, String(BRIEF_TTL_SECONDS), latestPointerValue],
-  ];
-  // Flag on: write the sibling, or DEL it so a stale one cannot outlive a
-  // switch back to English. Flag off: no brief:l10n: command at all.
-  let siblingIndex = -1;
-  if (localizedEnvelope) {
-    siblingIndex = briefCommands.length;
-    briefCommands.push(['SETEX', briefLocalizedKey(userId, issueSlot), String(BRIEF_TTL_SECONDS), JSON.stringify(localizedEnvelope)]);
-  } else if (briefL10nConfig.enabled) {
-    briefCommands.push(['DEL', briefLocalizedKey(userId, issueSlot)]);
-  }
-  let pipelineErrors;
-  try {
-    const pipelineResult = await redisPipeline(briefCommands, 5_000, true);
-    if (!pipelineResult || !Array.isArray(pipelineResult) || pipelineResult.length < 2) {
-      throw new Error('null pipeline response from Upstash');
-    }
-    pipelineErrors = briefPipelineErrors(pipelineResult, 2, siblingIndex);
-    if (pipelineErrors.fatal) throw new Error(`Upstash SETEX error: ${pipelineErrors.fatal}`);
-  } catch (err) {
-    // A failed or lost write may still have stored an envelope. If the account
-    // was erased meanwhile, remove it before failing; a failed cleanup fails
-    // with both reasons, so the compose is retried and the envelope is not
-    // silently left behind.
-    try {
-      await undoBriefWriteIfErased(userId, issueSlot, (commands) => redisPipeline(commands, 5_000, true));
-    } catch (cleanupErr) {
-      throw new Error(`${err instanceof Error ? err.message : String(err)}; ${cleanupErr instanceof Error ? cleanupErr.message : String(cleanupErr)}`);
-    }
-    throw err;
-  }
-  if (pipelineErrors.other.length > 0) {
-    console.warn(`[digest] brief index/sibling write error user=${userId}: ${pipelineErrors.other.join('; ')}`);
+  const stored = await storeBrief({
+    userId,
+    issueSlot,
+    envelope: finalEnvelope,
+    latestPointer,
+    localized: localizedEnvelope,
+    clearStaleLocalized: briefL10nConfig.enabled,
+    ttlSeconds: BRIEF_TTL_SECONDS,
+    indexedAtMs: Date.now(),
+  }, (commands) => redisPipeline(commands, BRIEF_REDIS_TIMEOUT_MS, true));
+  if (stored.otherErrors.length > 0) {
+    console.warn(`[digest] brief index/sibling write error user=${userId}: ${stored.otherErrors.join('; ')}`);
   }
   // The magazine and carousel read the stored sibling. Without it they render
   // English, so the email and channels go out in English too.
-  if (pipelineErrors.siblingFailed) {
+  if (stored.siblingFailed) {
     localizedEnvelope = null;
     localizedSynthesis = null;
   }
   const briefLang = localizedEnvelope ? targetLang : 'en';
-  // The account may have been erased while this compose ran; see briefErasedKey.
-  if (await undoBriefWriteIfErased(userId, issueSlot, (commands) => redisPipeline(commands, 5_000, true))) {
-    throw new Error('account erased during compose; brief removed');
-  }
 
   const magazineUrl = await signBriefUrl({
     userId,
@@ -2304,46 +2378,28 @@ async function main() {
   // whether any story also ships in a digest. Never throws.
   await scanAndEnqueueWatchlistStoryEvents(nowMs);
 
-  let rules;
-  try {
-    const res = await fetch(`${CONVEX_SITE_URL}/relay/digest-rules`, {
-      method: 'GET',
-      headers: {
-        Authorization: `Bearer ${RELAY_SECRET}`,
-        'User-Agent': 'worldmonitor-digest/1.0',
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-    if (!res.ok) {
-      console.error('[digest] Failed to fetch rules:', res.status);
-      await writeDigestLastRunMeta({
-        startedAtMs: nowMs,
-        status: 'error',
-        errorReason: `fetch_rules_http_${res.status}`,
-      });
-      // Not a `return`: a run that never obtained its rules delivered nothing,
-      // and resolving main() here let the process exit 0 — Railway recorded
-      // the 2026-09-16 relay-auth outage (#8208) as a green cron until the
-      // /api/health staleness window elapsed (#8215). Exit non-zero, the same
-      // way the brief-compose gate at the end of main() does, so a 401/5xx
-      // from the relay shows red immediately. The seed-meta write above stays
-      // first so health still sees the reason.
-      await flushPendingLlmEvents();
-      process.exit(1);
-    }
-    rules = await res.json();
-  } catch (err) {
-    console.error('[digest] Fetch rules failed:', err.message);
+  // Retries network errors, timeouts, 5xx and 429 a few times before giving
+  // up (scripts/lib/digest-rules-fetch.mjs). A run that never obtains its
+  // rules delivered nothing, so it still exits non-zero: resolving main()
+  // here let the 2026-09-16 relay-auth outage (#8208) show as a green cron
+  // until the /api/health staleness window elapsed (#8215). The seed-meta
+  // write stays first so health still sees the reason.
+  const rulesFetch = await fetchDigestRules({
+    url: `${CONVEX_SITE_URL}/relay/digest-rules`,
+    secret: RELAY_SECRET,
+    fetchImpl: (...args) => fetch(...args),
+  });
+  if (!rulesFetch.ok) {
+    console.error('[digest] Fetch rules failed:', rulesFetch.errorReason);
     await writeDigestLastRunMeta({
       startedAtMs: nowMs,
       status: 'error',
-      errorReason: `fetch_rules_failed:${err.message}`,
+      errorReason: rulesFetch.errorReason,
     });
-    // Same contract as the non-ok branch: a network failure or timeout
-    // reaching the relay is a failed run, not a quiet one (#8215).
     await flushPendingLlmEvents();
     process.exit(1);
   }
+  let rules = rulesFetch.rules;
 
   if (!Array.isArray(rules)) {
     console.error('[digest] Malformed rules response: expected an array');
@@ -2518,7 +2574,7 @@ async function main() {
           composeMissUsers.add(rule.userId);
         }
         // Fall through — no canonical filter; this rule iterates
-        // through isDue / isUserPro / buildDigest / send normally.
+        // through isDue / getDigestDeliveryAccess / buildDigest / send normally.
       }
 
       const lastSentKey = `digest:last-sent:v1:${rule.userId}:${rule.variant}`;
@@ -2529,9 +2585,9 @@ async function main() {
 
       if (!isDue(rule, lastSentAt)) continue;
 
-      const pro = await isUserPro(rule.userId);
-      if (!pro) {
-        console.log(`[digest] Skipping ${rule.userId} — not PRO`);
+      const deliveryAccess = await getDigestDeliveryAccess(rule.userId, Date.now());
+      if (!deliveryAccess.eligible) {
+        console.log(`[digest] Skipping ${rule.userId} — not PRO or active trial`);
         continue;
       }
 
@@ -2648,6 +2704,7 @@ async function main() {
         channelLead,
         magazineUrl,
         channelLang,
+        deliveryAccess.trialDay,
       );
       // Email gets the FULL structured synthesis (lead + threads +
       // signals) so the editorial block matches the old Brain B
@@ -2673,6 +2730,7 @@ async function main() {
         magazineUrl,
         maxBytes: DIGEST_EMAIL_MAX_HTML_BYTES - unsubscribeBytes,
         lang: channelLang,
+        trialDay: deliveryAccess.trialDay,
       });
       if (htmlTruncated) {
         console.warn(
@@ -2833,6 +2891,17 @@ async function main() {
       // the cron's isDue gate (per-rule grain). Two separate concerns;
       // both writes happen on success.
       const deliveredLogResults = [];
+
+      // Re-check trial eligibility against wall-clock Date.now() immediately before
+      // channel dispatch so a 7-day trial that expired during buildDigest / channel
+      // fetch / cooldown reads is never delivered past expiresAt.
+      if (!deliveryAccess.isPro) {
+        const preDispatchAccess = await getDigestDeliveryAccess(rule.userId, Date.now());
+        if (!preDispatchAccess.eligible) {
+          console.log(`[digest] Skipping ${rule.userId} — trial expired before dispatch`);
+          continue;
+        }
+      }
 
       await withDeliveryReports(async () => {
         for (const ch of deliverableChannels) {
@@ -3143,6 +3212,15 @@ async function main() {
 
   console.log(`[digest] Cron run complete: ${sentCount} digest(s) sent`);
 
+  // Heartbeat for the send phase (#11970). The default-brief pass below runs
+  // for up to BRIEF_ONLY_COMPOSE_BUDGET_MS, and a deploy that stopped the
+  // container during it left no heartbeat for a run that had already
+  // delivered every digest. The writes at the end of the run replace this one.
+  const sendPhaseRun = sendFailed > 0
+    ? { startedAtMs: nowMs, status: 'error', sentCount, errorReason: `send_failed:${sendFailed}:sent:${sentCount}` }
+    : { startedAtMs: nowMs, sentCount };
+  await writeDigestLastRunMeta(sendPhaseRun);
+
   // Default-brief pass: in-app briefs for paid users without a digest rule.
   // Runs after deliveries so it never delays a scheduled digest, and under a
   // time budget so a cold start (every user needs a fresh synthesis) cannot
@@ -3157,6 +3235,23 @@ async function main() {
     });
     composeSuccess += briefOnly.composeSuccess;
     composeFailed += briefOnly.composeFailed;
+  }
+
+  // Targeted Discovery Drop pass (PR3): stays inert while DISCOVERY_DROPS_ENABLED
+  // is unset/false until PR1 shadow validation satisfies SC1 and SC2.
+  try {
+    const dropResult = await runDiscoveryDropsPass({
+      resend,
+      from: RESEND_FROM,
+      convexSiteUrl: CONVEX_SITE_URL,
+      onlyUserId: onlyUserFilter.kind === 'active' ? onlyUserFilter.userId : null,
+      env: process.env,
+    });
+    if (dropResult.enabled) {
+      console.log(`[digest] discovery-drops: sent=${dropResult.sent} failed=${dropResult.failed} skipped=${JSON.stringify(dropResult.skipped)}`);
+    }
+  } catch (err) {
+    console.warn('[digest] discovery-drops pass failed:', err instanceof Error ? err.message : String(err));
   }
 
   // Brief-compose failure gate. Runs at the very end so a compose-
@@ -3185,12 +3280,7 @@ async function main() {
   // on the next tick. A tick where no send succeeded still exits non-zero,
   // so an Upstash or relay outage keeps Railway red.
   if (sendFailed > 0) {
-    await writeDigestLastRunMeta({
-      startedAtMs: nowMs,
-      status: 'error',
-      sentCount,
-      errorReason: `send_failed:${sendFailed}:sent:${sentCount}`,
-    });
+    await writeDigestLastRunMeta(sendPhaseRun);
     if (sentCount === 0) {
       console.warn(`[digest] send: exiting non-zero — all ${sendFailed} attempted rule(s) failed`);
       await flushPendingLlmEvents();

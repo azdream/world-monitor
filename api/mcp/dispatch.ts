@@ -1,9 +1,9 @@
-import { countryBriefDirectViewSchema, countryRiskDirectViewSchema, normalizeCountryDirectRead } from '../../shared/country-brief-host';
+import { countryBriefDirectViewSchema, countryPickerViewSchema, countryRiskDirectViewSchema, normalizeCountryDirectRead } from '../../shared/country-brief-host';
 import { buildAttributionRider, mergeAttributionRider } from '../../shared/attribution-rider';
 import { readExistsFlags, readJsonFromUpstash, readRawJsonFromUpstash, redisPipeline } from '../_upstash-json.js';
 // @ts-expect-error — Edge-safe JS envelope mirror.
 import { unwrapEnvelope } from '../_seed-envelope.js';
-import { chokepointCacheIdentity, chokepointSourcePolicy, type ChokepointPanelRead } from './_chokepoint-snapshot';
+import { CHOKEPOINT_DATASET_FRESHNESS_KEYS, chokepointCacheIdentity, chokepointSourcePolicy, type ChokepointPanelRead } from './_chokepoint-snapshot';
 import { newsIntelligenceFreshness, newsIntelligenceReuseUntil, type NewsIntelligencePanelRead } from './_news-intelligence-snapshot';
 import { resolveCountryArg, resolveCountryFilter } from './_country-args';
 import { validateToolArgs } from './_validate-args';
@@ -15,7 +15,7 @@ import { secondsUntilUtcMidnight } from '../../server/_shared/pro-mcp-token';
 import { OPERATOR_KEY_DAILY_CEILINGS, reportHighUsageIfCrossed } from '../../server/_shared/high-usage-alarm';
 import { hashKeySync } from '../../server/_shared/usage-identity';
 import { readAccountAllowance } from './_account-allowance';
-import { applyPerMinuteLimit, getMcpBillingVerificationDenial, runContextPreChecks, wwwAuthHeader } from './auth';
+import { applyPerMinuteLimit, getMcpBillingVerificationDenial, markMcpEligibleUserInRedis, runContextPreChecks, wwwAuthHeader } from './auth';
 import { getClientIp } from '../../server/_shared/client-ip';
 import { FeedbackRejectedError, REPORT_ISSUE_TOOL } from './registry/feedback-tools';
 import { BillingDenialError, RpcValidationError, ToolBackoffError, UpstreamHttpError } from './billing-denial';
@@ -35,13 +35,16 @@ import { forecastTheaterReadSchema } from '../../shared/forecast-theaters';
 import { chokepointPanelViewSchema, conflictPanelViewSchema, disasterPanelViewSchema, forecastCaseReadSchema, forecastPanelReadSchema, marketPanelViewSchema, newsIntelligencePanelViewSchema, predictionPanelViewSchema, worldBriefPanelViewSchema, type PanelUsage } from '../../shared/panel-admission';
 import { isSharedRestCounter, readDailyAllowance, reserveQuota, resolveDailyLimit, type McpBudget } from './quota';
 import { reserveFreeAccountAllowance } from './free-account-allowance';
-import { buildMcpStructuredDenial, type McpDenial } from './upgrade';
+import { buildMcpStructuredDenial, buildMcpToolResultRefusal, type McpDenial } from './upgrade';
 import { CHATGPT_HIDDEN_TOOLS, isChatGptHost } from './host-policy';
 import { pointerOnlyNewsResult } from './chatgpt-news';
-import { MCP_UPGRADE_URL } from '../../shared/mcp-attribution';
+import { BILLING_PORTAL_URL } from '../../server/_shared/entitlement-coverage';
+import { MCP_UPGRADE_URL, mcpFreeUpgradeUrl } from '../../shared/mcp-attribution';
 import {
   checkoutProductIdForPlan,
   MCP_CHECKOUT_PLANS,
+  paidAccountOmittedPlanRefusal,
+  recommendedPlanFor,
   START_UPGRADE_TOOL,
   startUpgradeCheckout,
   type StartUpgradeResult,
@@ -56,7 +59,7 @@ import {
   principalIdForLog,
   telemetryEnabled,
 } from './telemetry';
-import { recordToolCall, setUsageDescribeMiss, type McpUsage } from './usage';
+import { recordToolCall, setUsageDescribeMiss, setUsageRefusal, type McpUsage } from './usage';
 import type {
   CacheToolDef,
   ConflictSourceObservation,
@@ -313,6 +316,15 @@ async function executeCacheTool(
     unreadable = indices.filter(index => !dataReads[index]!.ok).map(index => labels[index]!);
     activationUnknown &&= required.includes('_countries');
     chokepointPolicy = chokepointSourcePolicy(data, unwrapped.map(value => value._seed), metas, params, evaluatedAt, activationStates.size === activationKeys.length);
+  } else if (tool.name === 'get_chokepoint_status' && argStrList(params.dataset).length > 0) {
+    // This tool declares no _datasetKeys (the panel policy reads its six
+    // sources by position), so a dataset call still reads and judges every
+    // key. `stale` stays the bundle verdict; `cached_at` dates only the
+    // returned sections, so a baselines-only read carries the baselines stamp
+    // rather than a live seed's.
+    const selectedChecks = new Set(chokepointCacheIdentity(params).dataset.map(label => CHOKEPOINT_DATASET_FRESHNESS_KEYS[label]));
+    const indices = freshnessChecks.flatMap((check, index) => selectedChecks.has(check.key) ? [index] : []);
+    cached_at = evaluateFreshness(indices.map(index => freshnessChecks[index]!), indices.map(index => metas[index]), evaluatedAt, activationStates).cached_at;
   }
 
   const reuseUntil = panel === 'chokepoints' ? chokepointPolicy!.reuseUntil : panel === 'natural-disasters'
@@ -372,7 +384,18 @@ async function executeCacheTool(
     ...(contentFreshnessPendingUntil === undefined ? {} : { contentFreshnessPendingUntil }),
     // An inform-only host (ChatGPT) gets the locked list without the plans link.
     ...(lockedKeys.length > 0
-      ? { locked: lockedKeys.map(key => cacheKeyLabel(tool, key)), ...(execution?.informOnly ? {} : { upgradeUrl: MCP_UPGRADE_URL }) }
+      ? {
+          locked: lockedKeys.map(key => cacheKeyLabel(tool, key)),
+          ...(execution?.informOnly
+            ? {}
+            : {
+                upgradeUrl: execution?.pausedAfterPaymentFailure
+                  ? BILLING_PORTAL_URL
+                  : execution?.freeAccountAllowance
+                    ? mcpFreeUpgradeUrl('locked-cache')
+                    : MCP_UPGRADE_URL,
+              }),
+        }
       : {}),
     data: result,
   };
@@ -507,6 +530,31 @@ async function resolveFeedbackCaller(
   };
 }
 
+const ELIGIBLE_MARKER_TIMEOUT_MS = 400;
+
+function nextUtcMidnightIso(): string {
+  const reset = new Date();
+  reset.setUTCHours(24, 0, 0, 0);
+  return reset.toISOString();
+}
+
+async function markEligibleWithTimeout(
+  marker: (userId: string) => Promise<void>,
+  userId: string,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      marker(userId).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, ELIGIBLE_MARKER_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function dispatchToolsCall(
   req: Request,
   context: McpAuthContext,
@@ -540,6 +588,9 @@ export async function dispatchToolsCall(
   // The pre-check read `travelRiskAssessment: true` off the caller's
   // entitlement (#10451). Omitted → tools that require it are refused.
   travelRiskAssessment?: boolean,
+  // The free-allowance owner is paused after a failed renewal (#11213).
+  // Denials then name the billing portal and carry no checkout hint.
+  paymentFailed?: boolean,
 ): Promise<Response> {
   const id = body.id ?? null;
   // Every argument-validation failure goes through here. Protocol errors (a
@@ -552,16 +603,25 @@ export async function dispatchToolsCall(
     : rpcError(id, -32602, message, corsHeaders, data);
   // Only a user-bound caller can call start_upgrade, so only they get a
   // checkout hint. The free allowance is upgraded as free even when a lapsed
-  // paid row still carries its old plan key.
-  const upgradeFrom = context.kind === 'pro' || context.kind === 'user_key'
-    ? (freeAccountAllowance ? 'free' : planKey)
-    : undefined;
+  // paid row still carries its old plan key. A paused owner gets none:
+  // checkout is blocked until the card is fixed.
+  const pausedAfterPaymentFailure = freeAccountAllowance === true && paymentFailed === true;
+  const upgradeFrom = pausedAfterPaymentFailure
+    ? undefined
+    : context.kind === 'pro' || context.kind === 'user_key'
+      ? (freeAccountAllowance ? 'free' : planKey)
+      : undefined;
   const p = body.params as { name?: string; arguments?: Record<string, unknown> } | null;
   const dedicatedPanel = !freeAccountAllowance && budget?.allowance !== 'api'
     && (context.kind === 'pro' || context.kind === 'user_key');
-  const deferredBurst = toolBurstPerMinute !== undefined && dedicatedPanel && typeof p?.name === 'string' && p.arguments?.panel_request !== undefined
+  let deferredBurstPending = toolBurstPerMinute !== undefined && dedicatedPanel && typeof p?.name === 'string' && p.arguments?.panel_request !== undefined
     && p.name !== 'open_country_brief' && p.name !== 'open_news_dashboard' && p.name !== 'get_mcp_allowance';
-  if (toolBurstPerMinute !== undefined && !deferredBurst) {
+  const enforceDeferredBurst = async (): Promise<Response | null> => {
+    if (!deferredBurstPending || toolBurstPerMinute === undefined) return null;
+    deferredBurstPending = false;
+    return applyPerMinuteLimit(context, corsHeaders, toolBurstPerMinute, id);
+  };
+  if (toolBurstPerMinute !== undefined && !deferredBurstPending) {
     // An Enterprise contract member's data calls spend the account's burst,
     // which its REST requests share. The quota-exempt metadata tools fetch no
     // data, so they stay on the per-user limiter (get_mcp_allowance on its
@@ -576,23 +636,65 @@ export async function dispatchToolsCall(
   // ChatGPT is not offered the checkout tool (host-policy.ts), so a call to it
   // resolves exactly like a name that was never registered.
   const chatGptHost = isChatGptHost(req);
+  const markEligibleIfFreeNonChatGpt = async (): Promise<void> => {
+    if (chatGptHost || !freeAccountAllowance || pausedAfterPaymentFailure) return;
+    if (context.kind !== 'pro' && context.kind !== 'user_key') return;
+    const marker = deps.markMcpEligibleUser ?? markMcpEligibleUserInRedis;
+    await markEligibleWithTimeout(marker, context.userId);
+  };
+  const emitToolRefusal = async (
+    denial: McpDenial,
+    legacyCode: number,
+    legacyStatus: number,
+    opts?: { retryAfter?: string; resetsAt?: string; retryAfterSeconds?: number; surface?: string },
+  ): Promise<Response> => {
+    await markEligibleIfFreeNonChatGpt();
+    const builtDenial = buildMcpStructuredDenial(denial);
+    const offerPlan = chatGptHost
+      ? null
+      : ('recommendedPlan' in builtDenial.data && typeof builtDenial.data.recommendedPlan === 'string'
+        ? builtDenial.data.recommendedPlan
+        : null);
+    setUsageRefusal(usage, {
+      denialReason: denial.reason,
+      offerPlan,
+      ...(inputErrorsAsToolResults ? { phase: 'refusal' } : {}),
+    });
+    if (inputErrorsAsToolResults) {
+      if (usage) usage.noReplay = true;
+      return rpcOk(
+        id,
+        buildMcpToolResultRefusal(denial, {
+          informOnly: chatGptHost,
+          resetsAt: opts?.resetsAt,
+          retryAfterSeconds: opts?.retryAfterSeconds,
+          surface: opts?.surface,
+        }),
+        corsHeaders,
+      );
+    }
+    return mcpDenialResponse(
+      denial,
+      legacyCode,
+      legacyStatus,
+      id,
+      corsHeaders,
+      opts?.retryAfter === undefined ? undefined : { retryAfter: opts.retryAfter },
+    );
+  };
   const resolved = chatGptHost && CHATGPT_HIDDEN_TOOLS.has(p.name)
     ? { kind: 'unknown' as const }
     : TOOL_ALIASES.resolve(p.name, p.arguments);
   if (resolved.kind === 'unknown') {
-    if (deferredBurst) {
-      const limited = await applyPerMinuteLimit(context, corsHeaders, toolBurstPerMinute, id);
-      if (limited) return limited;
-    }
+    const limited = await enforceDeferredBurst();
+    if (limited) return limited;
     // Cap the echoed tool name — same reflection-amplification class as the
     // handler.ts method echo (see a2a.ts Greptile #4824 precedent).
     return rpcError(id, -32602, `Unknown tool: ${p.name.slice(0, 100)}`, corsHeaders, { ...REPORT_GUIDANCE });
   }
   if (resolved.kind === 'invalid') {
-    if (deferredBurst) {
-      const limited = await applyPerMinuteLimit(context, corsHeaders, toolBurstPerMinute, id);
-      if (limited) return limited;
-    }
+    const limited = await enforceDeferredBurst();
+    if (limited) return limited;
     return invalidArguments('Invalid params', { violations: resolved.violations });
   }
   const tool = resolved.tool;
@@ -644,7 +746,19 @@ export async function dispatchToolsCall(
     if (Object.keys(upgradeArgs).some(key => key !== 'plan')) {
       return invalidArguments('start_upgrade accepts only plan; it takes no jmespath projection.');
     }
-    const plan = typeof upgradeArgs.plan === 'string' ? upgradeArgs.plan : '';
+    let plan: string;
+    if (upgradeArgs.plan === undefined) {
+      if (pausedAfterPaymentFailure) {
+        return emitToolRefusal({ reason: 'payment-failed' }, -32002, 403);
+      }
+      if (!freeAccountAllowance) {
+        setUsageRefusal(usage, { denialReason: 'already-subscribed', offerPlan: null, phase: 'refusal' });
+        return paidAccountOmittedPlanRefusal(planKey, id, corsHeaders);
+      }
+      plan = recommendedPlanFor(upgradeFrom) ?? '';
+    } else {
+      plan = typeof upgradeArgs.plan === 'string' ? upgradeArgs.plan : '';
+    }
     const productId = checkoutProductIdForPlan(plan);
     if (!productId) {
       return invalidArguments(
@@ -653,7 +767,18 @@ export async function dispatchToolsCall(
         { plans: MCP_CHECKOUT_PLANS },
       );
     }
-    const upgrade = await startUpgradeCheckout(deps.createCheckout, context.userId, plan, productId, id, corsHeaders, ctx);
+    await markEligibleIfFreeNonChatGpt();
+    const upgrade = await startUpgradeCheckout(deps.createCheckout, context.userId, plan, productId, id, corsHeaders, ctx, {
+      previewSwitch: deps.previewApiStarterSwitch,
+      callerPlanKey: planKey,
+      onRefusal: (reason) => {
+        setUsageRefusal(usage, {
+          denialReason: reason,
+          offerPlan: null,
+          ...(reason === 'checkout-rate-limited' ? {} : { phase: 'refusal' }),
+        });
+      },
+    });
     if (upgrade instanceof Response) return upgrade;
     startUpgradeResult = upgrade;
   }
@@ -687,14 +812,56 @@ export async function dispatchToolsCall(
   // A plan-feature tool (#10451) is refused first, so a free account is told
   // which plans include it rather than the generic Pro copy below.
   if (tool._planFeature === 'travelRiskAssessment' && context.kind !== 'env_key' && travelRiskAssessment !== true) {
-    if (deferredBurst) {
-      const limited = await applyPerMinuteLimit(context, corsHeaders, toolBurstPerMinute, id);
-      if (limited) return limited;
-    }
-    return mcpDenialResponse({ reason: 'upgrade-required', planFeature: tool._planFeature, upgradeFrom }, -32002, 403, id, corsHeaders);
+    const limited = await enforceDeferredBurst();
+    if (limited) return limited;
+    if (pausedAfterPaymentFailure) return emitToolRefusal({ reason: 'payment-failed' }, -32002, 403);
+    return emitToolRefusal({ reason: 'upgrade-required', planFeature: tool._planFeature, upgradeFrom }, -32002, 403);
   }
   if (freeAccountAllowance && toolAccess(tool) === 'subscription') {
-    return mcpDenialResponse({ reason: 'upgrade-required', upgradeFrom }, -32002, 403, id, corsHeaders);
+    return emitToolRefusal(
+      pausedAfterPaymentFailure ? { reason: 'payment-failed' } : { reason: 'upgrade-required', upgradeFrom },
+      -32002,
+      403,
+      { surface: tool._uiResourceUri ? 'widget' : 'refusal' },
+    );
+  }
+  if (tool._requiresWriteScope === true) {
+    const limited = await enforceDeferredBurst();
+    if (limited) return limited;
+    if (context.kind === 'env_key') {
+      return rpcError(
+        id,
+        -32002,
+        'Write tools require a user-bound Pro credential with mcp:write scope; operator API keys cannot mutate account state.',
+        corsHeaders,
+        { code: 'WRITE_SCOPE_REQUIRED' },
+        403,
+      );
+    }
+    if (context.kind === 'free' || freeAccountAllowance) {
+      return emitToolRefusal(
+        pausedAfterPaymentFailure ? { reason: 'payment-failed' } : { reason: 'upgrade-required', upgradeFrom },
+        -32002,
+        403,
+      );
+    }
+    const hasWriteScope = typeof context.scope === 'string'
+      && context.scope.trim().split(/\s+/).includes('mcp:write');
+    // OAuth Pro tokens and all OAuth-issued user_key bearers (which never set
+    // context.apiKey, including legacy pre-scope Redis records) MUST carry
+    // mcp:write. Only direct X-WorldMonitor-Key header user keys set
+    // context.apiKey and are inherently user-bound.
+    const needsExplicitScope = context.kind === 'pro' || !context.apiKey || context.scope !== undefined;
+    if (needsExplicitScope && !hasWriteScope) {
+      return rpcError(
+        id,
+        -32002,
+        'Insufficient OAuth scope: mcp:write is required for this write tool.',
+        corsHeaders,
+        { code: 'INSUFFICIENT_SCOPE', required_scope: 'mcp:write' },
+        403,
+      );
+    }
   }
 
   // Panel allocation can also spend quota, so reject caller-input errors
@@ -720,15 +887,23 @@ export async function dispatchToolsCall(
     } else validateToolArgs(tool, aliasArguments ?? (p.arguments === undefined ? {} : p.arguments));
   } catch (error) {
     if (!(error instanceof RpcValidationError)) throw error;
-    if (deferredBurst) {
-      const limited = await applyPerMinuteLimit(context, corsHeaders, toolBurstPerMinute, id);
-      if (limited) return limited;
-    }
+    const limited = await enforceDeferredBurst();
+    if (limited) return limited;
     return invalidArguments('Invalid params', { violations: error.violations });
   }
 
   let panelRequest: PaidPanelAdmission | undefined;
   let panelUsage: PanelUsage | undefined;
+  let freeAccountUsage: {
+    used: number;
+    limit: number;
+    remaining: number;
+    resetsAt: string;
+    unit: 'calls';
+    windowsUsed: number;
+    windowsLimit: number;
+    windowsRemaining: number;
+  } | undefined;
   let panelRead: Awaited<ReturnType<typeof authorizePanelRead>> | undefined;
   const suppliedPanel = p.arguments?.panel_request;
   // `response_mode` (#9722) only shapes the response after execution, like
@@ -739,6 +914,9 @@ export async function dispatchToolsCall(
   const spokenLanguage = spokenLanguageOf(p.arguments?.spoken_language);
   const callArguments = Object.fromEntries(Object.entries(p.arguments ?? {}).filter(([key]) => key !== 'panel_request' && key !== 'response_mode' && key !== 'spoken_language'));
   let sourceArguments = callArguments;
+  // An open with no country shows the view's country picker: nothing is admitted or charged.
+  const countryPickerOpen = tool.name === 'open_country_brief' && suppliedPanel === undefined
+    && countryPickerViewSchema.safeParse(Object.fromEntries(Object.entries(callArguments).filter(([key]) => key !== 'jmespath'))).success;
   // Callers without a dedicated panel allowance (API allowances, operator keys)
   // cannot hold a forecast panel_request; they read original evidence at the
   // tool's own weight instead. Free accounts and keyless callers never reach here.
@@ -903,7 +1081,7 @@ export async function dispatchToolsCall(
       panelUsage = panelRequest.usage;
       const readArgs = forecastPanelReadSchema.parse(Object.fromEntries(Object.entries(admissionArgs).filter(([key]) => key !== 'refresh' && key !== 'request_id')));
       panelRead = await authorizePanelRead(context, deps.redisPipeline, tool.name, readArgs, panelRequest.token);
-    } else if (dedicatedPanel && tool.name === 'open_country_brief') {
+    } else if (dedicatedPanel && tool.name === 'open_country_brief' && !countryPickerOpen) {
       panelRequest = await admitCountryPanel(context, budget, deps.redisPipeline, Object.fromEntries(Object.entries(callArguments).filter(([key]) => key !== 'jmespath')));
     } else if (dedicatedPanel && tool.name === 'open_news_dashboard') {
       if (suppliedPanel !== undefined) throw new PanelRequestError('Open or refresh the dashboard without a reader token.', 'invalid');
@@ -920,7 +1098,8 @@ export async function dispatchToolsCall(
       && (!dedicatedPanel || !panelRead || !/^[A-Z]{2}$/.test(panelRead.panel))) {
       throw new PanelRequestError('Raw Signals require a verified paid country panel read.', 'invalid');
     }
-    if (deferredBurst && panelRead) {
+    if (deferredBurstPending && panelRead) {
+      deferredBurstPending = false;
       const limited = await applyPerMinuteLimit(context, corsHeaders, PANEL_READ_LIMIT, id, { kind: 'panel', key: panelRead.rateLimitKey });
       if (limited) return limited;
     }
@@ -933,11 +1112,17 @@ export async function dispatchToolsCall(
   } catch (error) {
     reportPanelAllocation();
     if (!(error instanceof PanelRequestError)) throw error;
-    if (deferredBurst && !panelRead) {
-      const limited = await applyPerMinuteLimit(context, corsHeaders, toolBurstPerMinute, id);
+    if (!panelRead) {
+      const limited = await enforceDeferredBurst();
       if (limited) return limited;
     }
-    if (error.code === 'quota') return mcpDenialResponse({ reason: 'quota-exceeded', limit: error.limit ?? 0, sharedWithRestApi: false, upgradeFrom }, -32029, 429, id, corsHeaders, { retryAfter: String(secondsUntilUtcMidnight()) });
+    if (error.code === 'quota') {
+      setUsageRefusal(usage, {
+        denialReason: 'quota-exceeded',
+        offerPlan: chatGptHost ? null : (recommendedPlanFor(upgradeFrom) ?? null),
+      });
+      return mcpDenialResponse({ reason: 'quota-exceeded', limit: error.limit ?? 0, sharedWithRestApi: false, upgradeFrom }, -32029, 429, id, corsHeaders, { retryAfter: String(secondsUntilUtcMidnight()) });
+    }
     if (error.code === 'backend') return quotaBackendUnavailableResponse(id, corsHeaders);
     // Only `reads` carries retryAfter; `invalid` is a panel argument rejection.
     if (error.code === 'invalid') return invalidArguments(error.message);
@@ -957,6 +1142,7 @@ export async function dispatchToolsCall(
     && !isMetadataTool
     && !panelRequest
     && !panelRead
+    && !countryPickerOpen
   ) {
     if (freeAccountAllowance) {
       const reservation = await reserveFreeAccountAllowance(
@@ -966,18 +1152,38 @@ export async function dispatchToolsCall(
       if (!reservation.ok) {
         if (reservation.reason === 'allowance-exhausted') {
           // #6716 F2: a spent allowance is a QUOTA state, so it rides the same
-          // envelope as the Pro cap below — -32029 at HTTP 429 with Retry-After.
+          // envelope as the Pro cap below — -32029 at HTTP 429 with Retry-After
+          // on legacy / resources, or HTTP 200 isError:true on 2025-11-25+ tools/call.
           // It must never be -32001/401: docs/mcp-error-catalog.mdx documents that
           // pair as "re-authenticate via OAuth", so an RFC-9728 client would loop
           // (OAuth succeeds, retry, 401 again) on a condition re-auth cannot fix.
-          return mcpDenialResponse({ reason: 'allowance-exhausted', upgradeFrom }, -32029, 429, id, corsHeaders, {
-            retryAfter: String(secondsUntilUtcMidnight()),
+          const exhausted = pausedAfterPaymentFailure
+            ? { reason: 'allowance-exhausted' as const, paymentFailed: true as const }
+            : { reason: 'allowance-exhausted' as const, upgradeFrom };
+          const retryAfterSeconds = secondsUntilUtcMidnight();
+          return emitToolRefusal(exhausted, -32029, 429, {
+            retryAfter: String(retryAfterSeconds),
+            resetsAt: nextUtcMidnightIso(),
+            retryAfterSeconds,
+            surface: tool._uiResourceUri ? 'widget' : 'refusal',
           });
         }
         return quotaBackendUnavailableResponse(id, corsHeaders);
       }
       // Slot charged for good once dispatch begins (same GHSA-hcq5 posture as
       // reserveQuota). No caller-side rollback after this point.
+      if (typeof reservation.used === 'number' && typeof reservation.windowsUsed === 'number') {
+        freeAccountUsage = {
+          used: reservation.used,
+          limit: reservation.limit,
+          remaining: reservation.remaining ?? Math.max(0, reservation.limit - reservation.used),
+          resetsAt: reservation.resetsAt,
+          unit: 'calls',
+          windowsUsed: reservation.windowsUsed,
+          windowsLimit: reservation.windowsLimit,
+          windowsRemaining: reservation.windowsRemaining ?? Math.max(0, reservation.windowsLimit - reservation.windowsUsed),
+        };
+      }
     } else {
       const reservation = await reserveQuota(
         context.userId,
@@ -997,20 +1203,30 @@ export async function dispatchToolsCall(
           // A contract account's pool rejects only at its safety limit, and
           // the denial says so with the contract allowance beside it, as the
           // REST 429 does (server/_shared/account-rate-limit.ts).
-          return mcpDenialResponse(
-            budget?.account && budget.displayAllowance !== undefined
-              ? {
-                reason: 'quota-exceeded',
+          const quotaDenial = budget?.account && budget.displayAllowance !== undefined
+            ? {
+                reason: 'quota-exceeded' as const,
                 limit: reservation.floor,
                 allowance: budget.displayAllowance,
                 sharedWithRestApi: true,
               }
-              : {
-                reason: 'quota-exceeded',
+            : {
+                reason: 'quota-exceeded' as const,
                 limit: reservation.floor,
                 sharedWithRestApi: isSharedRestCounter(budget),
                 upgradeFrom,
-              },
+              };
+          const quotaBuilt = buildMcpStructuredDenial(quotaDenial);
+          setUsageRefusal(usage, {
+            denialReason: 'quota-exceeded',
+            offerPlan: chatGptHost
+              ? null
+              : ('recommendedPlan' in quotaBuilt.data && typeof quotaBuilt.data.recommendedPlan === 'string'
+                ? quotaBuilt.data.recommendedPlan
+                : null),
+          });
+          return mcpDenialResponse(
+            quotaDenial,
             -32029,
             429,
             id,
@@ -1049,7 +1265,7 @@ export async function dispatchToolsCall(
         panelUsage = { used: reservation.newCount, limit, remaining: limit === null ? null : Math.max(0, limit - reservation.newCount), resetsAt: reset.toISOString(), unit: 'requests' };
       }
     }
-  } else if (context.kind === 'env_key' && tool._freeTier !== true && !isMetadataTool) {
+  } else if (context.kind === 'env_key' && tool._freeTier !== true && !isMetadataTool && !countryPickerOpen) {
     // Operator keys carry no account and used to skip the daily counter
     // entirely, so one leaked key had no ceiling. They now reserve on their own
     // per-key dedicated counter (one unit per call, as on Pro's) against a
@@ -1117,11 +1333,20 @@ export async function dispatchToolsCall(
     } else {
       execution = createMcpToolExecutionContext(req.url);
       if (freeAccountAllowance) execution.freeAccountAllowance = true;
+      if (pausedAfterPaymentFailure) execution.pausedAfterPaymentFailure = true;
       execution.panelRequest = panelRequest;
       if (tool.name === 'get_country_brief_section' && panelRead && /^[A-Z]{2}$/.test(panelRead.panel)) execution.countryPanelCode = panelRead.panel;
       if (tool.name === 'get_mcp_allowance' && (context.kind === 'pro' || context.kind === 'user_key')) {
+        await markEligibleIfFreeNonChatGpt();
         execution.readAccountAllowance = async () => {
-          const allowance = await readAccountAllowance(context, deps, budget, freeAccountAllowance);
+          const allowance = await readAccountAllowance(
+            context,
+            deps,
+            budget,
+            freeAccountAllowance,
+            Date.now(),
+            { paymentFailed: pausedAfterPaymentFailure, informOnly: chatGptHost },
+          );
           if (!allowance) throw new Error('Allowance status is temporarily unavailable.');
           return allowance;
         };
@@ -1318,6 +1543,10 @@ export async function dispatchToolsCall(
         budget_exceeded: budgetExceeded,
       });
     }
+    const usageMeta = panelUsage ?? freeAccountUsage;
+    if (freeAccountAllowance && result && typeof result === 'object' && Array.isArray((result as { locked?: unknown }).locked)) {
+      await markEligibleIfFreeNonChatGpt();
+    }
     if (budgetExceeded) {
       // GHSA-hcq5: do NOT refund the Pro daily slot here. `_execute()` already
       // ran its full upstream fetch/compute before we measured the output, so
@@ -1333,11 +1562,11 @@ export async function dispatchToolsCall(
         hint,
         ...(notice ? { deprecation: notice } : {}),
       };
-      return rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(envelope) }], structuredContent: envelope, ...(panelUsage ? { _meta: { 'worldmonitor/usage': panelUsage } } : {}) }, corsHeaders);
+      return rpcOk(id, { content: [{ type: 'text', text: JSON.stringify(envelope) }], structuredContent: envelope, ...(usageMeta ? { _meta: { 'worldmonitor/usage': usageMeta } } : {}) }, corsHeaders);
     }
     if (forecastSnapshotToSave && panelRead) await panelRead.save(forecastSnapshotToSave);
 
-    return rpcOk(id, { content: [{ type: 'text', text }], structuredContent, ...(panelUsage ? { _meta: { 'worldmonitor/usage': panelUsage } } : {}) }, corsHeaders);
+    return rpcOk(id, { content: [{ type: 'text', text }], structuredContent, ...(usageMeta ? { _meta: { 'worldmonitor/usage': usageMeta } } : {}) }, corsHeaders);
   } catch (err: unknown) {
     // `latency_ms` is time-in-tool (from tStart, captured after the quota
     // reservation) so the P95 error-path dashboard isn't skewed by reservation
