@@ -811,6 +811,7 @@ const STANDALONE_KEYS = {
   pipelinesOil:             'energy:pipelines:oil:v1',
   storageFacilities:        'energy:storage-facilities:v1',
   fuelShortages:            'energy:fuel-shortages:v1',
+  drugPipeline:             'pharma:drug-pipeline:v1',
   energyDisruptions:        'energy:disruptions:v1',
   energyCrisisPolicies:     'energy:crisis-policies:v1',
   regionalSnapshots:        'intelligence:regional-snapshots:summary:v1',
@@ -2811,6 +2812,7 @@ const SEED_META = {
   pipelinesOil:         { key: 'seed-meta:energy:pipelines-oil',        maxStaleMin: 20_160, contentAgeInformational: true }, // 14d — same seed-pipelines.mjs publishes both keys
   storageFacilities:    { key: 'seed-meta:energy:storage-facilities',   maxStaleMin: 20_160, contentAgeInformational: true }, // 14d — weekly cron (7d) × 2 headroom
   fuelShortages:        { key: 'seed-meta:energy:fuel-shortages',       maxStaleMin: 2880 },   // 2d — daily cron × 2 headroom
+  drugPipeline:         { key: 'seed-meta:pharma:drug-pipeline',        maxStaleMin: 2880 },   // 2d — daily cron × 2 headroom; the 72h data TTL outlives it
   energyDisruptions:    { key: 'seed-meta:energy:disruptions',          maxStaleMin: 20_160 }, // 14d — weekly cron × 2 headroom
   energyCrisisPolicies: { key: 'seed-meta:energy:crisis-policies',      maxStaleMin: 60 * 24 * 400 }, // static data, ~400d TTL matches seeder
   aaiiSentiment:        { key: 'seed-meta:market:aaii-sentiment',       maxStaleMin: 20160 }, // weekly cron; 20160min = 14 days = 2x weekly cadence
