@@ -42,7 +42,7 @@ process.env.WORLDMONITOR_VALID_KEYS = 'test-key';
 process.env.RESILIENCE_PILLAR_COMBINE_ENABLED = 'true';
 process.env.RESILIENCE_SCHEMA_V2_ENABLED = 'true';
 
-const RESILIENCE_INTERVAL_PROBE_KEY = 'resilience:intervals:v12:US';
+const RESILIENCE_INTERVAL_PROBE_KEY = 'resilience:intervals:v13:US';
 const RESILIENCE_INTERVAL_METHODOLOGY = 'weight-perturbation-sensitivity-v3';
 const EDUCATION_META_KEY = 'seed-meta:resilience:education-attainment';
 const EDUCATION_DATA_KEY = 'resilience:education-attainment:v1';
@@ -888,6 +888,70 @@ const COLLECTORS = [
     collectorHealthName: 'energyIntelligence',
     collectorMetaKey: 'seed-meta:energy:intelligence',
     collectorDataKey: 'energy:intelligence:feed:v1',
+  },
+  // #11245 collectors (scripts/_intel-history-collectors.mjs).
+  {
+    domain: 'conflict',
+    resource: 'ucdp-events',
+    healthName: 'intelHistoryIngestConflictUcdp',
+    seedHealthDomain: 'intel-history:conflict:ucdp-events',
+    collectorHealthName: 'ucdpEvents',
+    collectorMetaKey: 'seed-meta:conflict:ucdp-events',
+    collectorDataKey: 'conflict:ucdp-events:v1',
+  },
+  {
+    domain: 'unrest',
+    resource: 'events',
+    healthName: 'intelHistoryIngestUnrestEvents',
+    seedHealthDomain: 'intel-history:unrest:events',
+    collectorHealthName: 'unrestEvents',
+    collectorMetaKey: 'seed-meta:unrest:events',
+    collectorDataKey: 'unrest:events:v1',
+  },
+  {
+    domain: 'cyber',
+    resource: 'threats',
+    healthName: 'intelHistoryIngestCyberThreats',
+    seedHealthDomain: 'intel-history:cyber:threats',
+    collectorHealthName: 'cyberThreats',
+    collectorMetaKey: 'seed-meta:cyber:threats',
+    collectorDataKey: 'cyber:threats-bootstrap:v2',
+  },
+  {
+    domain: 'maritime',
+    resource: 'portwatch-disruptions',
+    healthName: 'intelHistoryIngestMaritimePortwatch',
+    seedHealthDomain: 'intel-history:maritime:portwatch-disruptions',
+    collectorHealthName: 'portwatchDisruptions',
+    collectorMetaKey: 'seed-meta:portwatch:disruptions',
+    collectorDataKey: 'portwatch:disruptions:active:v1',
+  },
+  {
+    domain: 'natural',
+    resource: 'earthquakes',
+    healthName: 'intelHistoryIngestNaturalEarthquakes',
+    seedHealthDomain: 'intel-history:natural:earthquakes',
+    collectorHealthName: 'earthquakes',
+    collectorMetaKey: 'seed-meta:seismology:earthquakes',
+    collectorDataKey: 'seismology:earthquakes:v1',
+  },
+  {
+    domain: 'natural',
+    resource: 'events',
+    healthName: 'intelHistoryIngestNaturalEvents',
+    seedHealthDomain: 'intel-history:natural:events',
+    collectorHealthName: 'naturalEvents',
+    collectorMetaKey: 'seed-meta:natural:events',
+    collectorDataKey: 'natural:events:v1',
+  },
+  {
+    domain: 'aviation',
+    resource: 'intl',
+    healthName: 'intelHistoryIngestAviationIntl',
+    seedHealthDomain: 'intel-history:aviation:intl',
+    collectorHealthName: 'intlDelays',
+    collectorMetaKey: 'seed-meta:aviation:intl',
+    collectorDataKey: 'aviation:delays:intl:v3',
   },
 ];
 

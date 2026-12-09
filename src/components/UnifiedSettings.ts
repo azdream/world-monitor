@@ -1,4 +1,8 @@
-import { CANONICAL_FEEDS, INTEL_SOURCES, SOURCE_REGION_MAP } from '@/config/feeds';
+import {
+  CANONICAL_FEEDS_META as CANONICAL_FEEDS,
+  INTEL_SOURCES_META as INTEL_SOURCES,
+  SOURCE_REGION_MAP,
+} from '@/config/feeds-meta';
 import { WEB_APP_ORIGIN } from '@/config/web-origin';
 import { openExternalUrl } from '@/services/external-navigation';
 import { THEATER_PRESETS, getTheaterPreset, getTheaterPresetEnableList, resolveTheaterPresetSources, type TheaterPreset } from '@/config/theater-presets';
@@ -16,6 +20,7 @@ import {
 import { isProUser } from '@/services/widget-store';
 import { SITE_VARIANT } from '@/config/variant';
 import { I18N_RESOURCES_LOADED_EVENT, t } from '@/services/i18n';
+import { copyText, dismissSecretCopyFallback } from '@/utils/copy-text';
 import { replaceRawI18nKeyPlaceholders } from '@/utils/i18n-raw-key-healer';
 import { createSettingsButton } from '@/components/settings-button';
 import { confirmDialog } from '@/components/confirm-dialog';
@@ -56,6 +61,7 @@ import { renderNotificationsSettings } from '@/services/notifications-settings';
 import { getAuthState, subscribeAuthState } from '@/services/auth-state';
 import { isClerkAuthEnabled, signOut } from '@/services/clerk';
 import { requestOwnAccountDeletion } from '@/services/account-deletion';
+import { downloadOwnAccountExport } from '@/services/account-export';
 import { track, trackAgentConnect, trackApiAction } from '@/services/analytics';
 import {
   getEntitlementState,
@@ -87,7 +93,7 @@ import {
   type SelfHostKeyWriteResult,
 } from '@/services/self-host-key';
 import { hasDesktopKeyAccess } from '../../shared/desktop-key-access.js';
-import { createEmbedKey, listEmbedKeys, revokeEmbedKey, type EmbedKeyInfo } from '@/services/embed-keys';
+import { createEmbedKey, listEmbedKeys, parseEmbedAllowedOrigins, revokeEmbedKey, type EmbedKeyInfo } from '@/services/embed-keys';
 import { listMcpClients, revokeMcpClient, fetchMcpQuota, type McpClientInfo, type McpQuota } from '@/services/mcp-clients';
 import { MCP_AGENT_CLIENTS, MCP_SERVER_URL, type McpAgentClient } from '@/config/mcp-agent-clients';
 import {
@@ -95,10 +101,22 @@ import {
   listCurrentPlanLimitNotices,
   type ApiPlanLimitNotice,
 } from '@/services/api-plan-limit-notices';
-import { setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
+import { isImeEnter, setTrustedHtml, trustedHtml } from '@/utils/dom-utils';
 import { checkoutConsentHtml, legalLinksHtml, LEGAL_LINK_ATTR } from '@/utils/legal-links';
 import { dashboardSiteLinksHtml } from '@/utils/dashboard-site-links';
 import { resolveDashboardSiteOrigin } from '@/config/dashboard-reference-links';
+import {
+  API_STARTER_SWITCH_SOURCE_PLANS,
+  API_SWITCH_ENTRY_LABEL,
+  API_SWITCH_UNAVAILABLE_BODY,
+} from '@/services/api-starter-switch-copy';
+import {
+  CORPORATE_TEAM_SEATS_LINK_LABEL,
+  CORPORATE_TEAM_SEATS_PREFIX,
+  CORPORATE_UPGRADE_DESC,
+  corporateUpgradeHeading,
+  getCorporateUpgradeNudge,
+} from '@/services/corporate-domain-nudge';
 import { createFocusTrap, type FocusTrap } from '@/utils/focus-trap';
 import {
   overlayHistory,
@@ -114,6 +132,15 @@ import {
   parseFontScale,
 } from '@/services/font-scale-settings';
 import { showToast } from '@/utils/toast';
+import {
+  IN_PLACE_UPGRADE_SOURCE_PLANS,
+  PRO_ANNUAL_SWITCH_SOURCE_PLAN,
+  UPGRADE_ENTRY_LABEL,
+  UPGRADE_UNAVAILABLE_BODY,
+  buildSwitchPromoLine,
+  switchCopy,
+} from '@/services/pro-business-upgrade-copy';
+import { activePromo, promoDisplayPrices, type PromoCampaign, type PromoDisplayPrices } from '../../shared/promo-campaign';
 import { declareOverlay } from '@/utils/open-modal';
 
 export interface UnifiedSettingsConfig {
@@ -148,6 +175,8 @@ export interface UnifiedSettingsConfig {
 /** What the self-host Desktop key section shows (plan 2026-11-04-001, U6). */
 /** What the user types to confirm account deletion. Not translated: it is a token, not prose. */
 const DELETION_PHRASE = 'DELETE';
+/** setTimeout's largest delay; a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 const SELF_HOST_KEY_TONE: Record<SelfHostKeyStatus, 'ok' | 'warn' | 'bad' | 'neutral'> = {
   none: 'neutral',
@@ -240,6 +269,8 @@ export class UnifiedSettings {
   private apiKeysLoading = false;
   private apiKeysError = '';
   private newlyCreatedKey: string | null = null;
+  /** Bumped when settings closes so a pending copy cannot reveal into the next open. */
+  private secretCopySession = 0;
   // ---- Embeds tab (partner-embed `wme_` keys) ----
   private embedKeys: EmbedKeyInfo[] = [];
   private embedKeysLoading = false;
@@ -274,6 +305,7 @@ export class UnifiedSettings {
   private deletionDialog: HTMLElement | null = null;
   private deletionFocusTrap: FocusTrap | null = null;
   private deletionBusy = false;
+  private accountDataBusy = false;
   private deletionError = '';
   private deletionPhraseHandler: (() => void) | null = null;
 
@@ -329,6 +361,34 @@ export class UnifiedSettings {
         return;
       }
 
+      if (target.closest('.upgrade-to-pro-business-btn')) {
+        const planKey = getSubscription()?.planKey;
+        import('@/services/checkout')
+          .then((m) => m.startProBusinessUpgrade(
+            planKey,
+            () => showToast(UPGRADE_UNAVAILABLE_BODY),
+            () => this.focusUpgradeToProBusinessButton(),
+          ))
+          .catch(() => showToast(UPGRADE_UNAVAILABLE_BODY));
+        return;
+      }
+
+      if (this.config.isDesktopApp && target.closest('.upgrade-corporate-team-link')) {
+        e.preventDefault();
+        void openExternalUrl(`${WEB_APP_ORIGIN}/pro#pricing`);
+        return;
+      }
+
+      if (target.closest('.switch-to-api-starter-btn')) {
+        import('@/services/checkout')
+          .then((m) => m.startApiStarterSwitch(() => this.focusSwitchToApiStarterButton()))
+          .then((outcome) => {
+            if (outcome === 'not-switchable') showToast(API_SWITCH_UNAVAILABLE_BODY);
+          })
+          .catch(() => showToast(API_SWITCH_UNAVAILABLE_BODY));
+        return;
+      }
+
       if (target.closest('.upgrade-to-business-btn')) {
         // Self-serve Starter→Business upgrade (#4634): open the Dodo customer
         // portal, which surfaces the prorated plan change via the product
@@ -348,6 +408,23 @@ export class UnifiedSettings {
             showToast(t('settings.account.portal.unavailable'));
           }
         });
+        return;
+      }
+
+      if (target.closest('.switch-to-yearly-btn')) {
+        const planKey = getSubscription()?.planKey;
+        import('@/services/checkout')
+          .then((m) => m.startProAnnualSwitch(
+            planKey,
+            () => showToast(switchCopy(t).unavailableBody),
+            () => this.focusSwitchToYearlyButton(),
+          ))
+          .catch(() => showToast(switchCopy(t).unavailableBody));
+        return;
+      }
+
+      if (target.closest('[data-download-account-data]')) {
+        void this.downloadAccountData();
         return;
       }
 
@@ -531,10 +608,11 @@ export class UnifiedSettings {
       if (target.closest('.api-keys-copy-btn')) {
         const key = this.newlyCreatedKey;
         if (key) {
-          void navigator.clipboard.writeText(key).then(() => {
-            const btn = this.overlay.querySelector<HTMLElement>('.api-keys-copy-btn');
-            if (btn) { btn.textContent = 'Copied!'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); }
-          });
+          this.copyOwnedSecret(
+            key,
+            () => this.overlay.isConnected && this.overlay.classList.contains('active') && this.newlyCreatedKey === key,
+            '.api-keys-copy-btn',
+          );
         }
         return;
       }
@@ -553,10 +631,11 @@ export class UnifiedSettings {
       if (target.closest('.embed-keys-copy-btn')) {
         const key = this.newlyCreatedEmbedKey;
         if (key) {
-          void navigator.clipboard.writeText(key).then(() => {
-            const btn = this.overlay.querySelector<HTMLElement>('.embed-keys-copy-btn');
-            if (btn) { btn.textContent = 'Copied!'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); }
-          });
+          this.copyOwnedSecret(
+            key,
+            () => this.overlay.isConnected && this.overlay.classList.contains('active') && this.newlyCreatedEmbedKey === key,
+            '.embed-keys-copy-btn',
+          );
         }
         return;
       }
@@ -591,6 +670,24 @@ export class UnifiedSettings {
         return;
       }
 
+      if (target.closest('.enterprise-ema-toggle-btn')) {
+        void this.enterpriseSeatsSection.handleEmaToggle();
+        return;
+      }
+      if (target.closest('.enterprise-ema-add-btn')) {
+        void this.enterpriseSeatsSection.handleEmaAdd();
+        return;
+      }
+      if (target.closest('.enterprise-ema-copy-btn')) {
+        void this.enterpriseSeatsSection.handleEmaCopyTenant();
+        return;
+      }
+      const emaRemoveBtn = target.closest<HTMLElement>('.enterprise-ema-remove-btn');
+      if (emaRemoveBtn?.dataset.issuer) {
+        void this.enterpriseSeatsSection.handleEmaRemove(emaRemoveBtn.dataset.issuer);
+        return;
+      }
+
       const agentControl = target.closest<HTMLElement>('[data-agent-connect]');
       // Resolve against the catalog so only closed ids reach analytics.
       const agentClient = MCP_AGENT_CLIENTS.find((c) => c.id === agentControl?.dataset.agentConnect);
@@ -606,13 +703,9 @@ export class UnifiedSettings {
           mcpCopyBtn.textContent = text;
           setTimeout(() => { mcpCopyBtn.textContent = label; }, 1500);
         };
-        // navigator.clipboard is async + can reject (insecure context, perms);
-        // fall back gracefully so the button never silently no-ops.
-        if (navigator.clipboard?.writeText) {
-          void navigator.clipboard.writeText(value).then(() => flash('Copied!')).catch(() => flash('Copy failed'));
-        } else {
-          flash('Copy unavailable');
-        }
+        void copyText(value).then((copied) => {
+          flash(copied ? 'Copied!' : 'Copy failed');
+        });
         return;
       }
     });
@@ -660,6 +753,8 @@ export class UnifiedSettings {
         this.sourceFilter = target.value;
         this.renderSourcesGrid();
         this.updateSourcesCounter();
+      } else if (target.matches('.enterprise-ema-issuer-input')) {
+        this.enterpriseSeatsSection.setEmaDraft(target.value);
       }
     });
 
@@ -684,15 +779,31 @@ export class UnifiedSettings {
     document.body.appendChild(this.overlay);
     this.unsubscribeAuth = subscribeAuthState((state) => {
       this.handleAccountIdentityChange(state.user?.id ?? null);
+      this.replaceUpgradeSection({ skipIfUnchanged: true });
     });
     // The verdict can land after Settings is built (the first read is never
     // awaited), and it changes on refresh or a premium denial.
     this.unsubscribeSelfHostKey = subscribeSelfHostKey(() => this.refreshSelfHostKeySection());
   }
 
+  private copyOwnedSecret(secret: string, stillHeld: () => boolean, buttonSelector: string): void {
+    const session = this.secretCopySession;
+    const held = () => stillHeld() && this.secretCopySession === session;
+    void copyText(secret, { secret: true, owner: 'settings', retain: held }).then((copied) => {
+      if (!held() || !copied) return;
+      const btn = this.overlay.querySelector<HTMLElement>(buttonSelector);
+      if (btn) {
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1500);
+      }
+    });
+  }
+
   private handleAccountIdentityChange(nextUserId: string | null): void {
     if (nextUserId === this.accountUserId) return;
 
+    this.secretCopySession += 1;
+    dismissSecretCopyFallback();
     this.closeDeletionDialog();
     this.accountUserId = nextUserId;
     this.accountDataGeneration += 1;
@@ -859,13 +970,33 @@ export class UnifiedSettings {
    * Swap the .upgrade-pro-section wrapper in place. Click handlers are
    * delegated at overlay level, so replacing the node needs no rebind.
    */
-  private replaceUpgradeSection(): void {
+  private replaceUpgradeSection(opts?: { skipIfUnchanged?: boolean }): void {
     const upgradeSection = this.overlay.querySelector('.upgrade-pro-section');
     if (!upgradeSection) return;
     const fresh = document.createElement('template');
     setTrustedHtml(fresh, trustedHtml(this.renderUpgradeSection().trim(), "legacy direct innerHTML migration"));
     const next = fresh.content.firstElementChild;
-    if (next) upgradeSection.replaceWith(next);
+    if (!next) return;
+    if (opts?.skipIfUnchanged && next.isEqualNode(upgradeSection)) return;
+
+    const activeEl = document.activeElement;
+    let restoreSelector: string | null = null;
+    if (activeEl instanceof HTMLElement && upgradeSection.contains(activeEl)) {
+      const escapeIdent = (s: string) =>
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(s)
+          : s.replace(/[^a-zA-Z0-9_-]/g, '\\$&');
+      const classes = [...activeEl.classList].filter((c) => c.length > 0);
+      if (classes.length > 0) {
+        restoreSelector = `${activeEl.tagName.toLowerCase()}.${classes.map(escapeIdent).join('.')}`;
+      }
+    }
+
+    upgradeSection.replaceWith(next);
+    if (restoreSelector) {
+      const restored = next.querySelector<HTMLElement>(restoreSelector);
+      if (restored?.isConnected) restored.focus();
+    }
   }
 
   public close(origin: OverlayCloseOrigin = 'control'): void {
@@ -912,6 +1043,8 @@ export class UnifiedSettings {
   }
 
   private teardownSettings(origin: OverlayCloseOrigin = 'control'): void {
+    this.secretCopySession += 1;
+    dismissSecretCopyFallback();
     this.releasePageEntry();
     if (origin === 'control' && this.historyRegistered) {
       overlayHistory.close('settings');
@@ -926,6 +1059,7 @@ export class UnifiedSettings {
     this.unsubscribeEntitlementVerification = null;
     this.unsubscribeSubscription?.();
     this.unsubscribeSubscription = null;
+    this.clearSwitchPromoExpiry();
     this.stopMcpQuotaPolling();
     this.closeDeletionDialog();
     this.resetPanelDraft();
@@ -970,6 +1104,24 @@ export class UnifiedSettings {
     this.config.onSourcesChanged?.();
   }
 
+  public refreshSourceToggles(): void {
+    const active = document.activeElement;
+    const focusedSource = active instanceof HTMLElement
+      && this.overlay.contains(active) && active.classList.contains('source-toggle-item')
+      ? active.dataset.source : undefined;
+    this.renderSourcesGrid();
+    this.updateSourcesCounter();
+    this.refreshSummaries();
+    if (focusedSource !== undefined) {
+      restoreSettingsToggleFocus(
+        true,
+        this.overlay.querySelectorAll<HTMLElement>('.source-toggle-item'),
+        'source',
+        focusedSource,
+      );
+    }
+  }
+
   public refreshPanelToggles(): void {
     this.resetPanelDraft();
     this.renderPanelsTab();
@@ -981,10 +1133,13 @@ export class UnifiedSettings {
   }
 
   public destroy(): void {
+    this.secretCopySession += 1;
+    dismissSecretCopyFallback();
     this.releasePageEntry();
     if (this.historyRegistered) overlayHistory.close('settings');
     this.historyRegistered = false;
     if (this.savedTimeout) clearTimeout(this.savedTimeout);
+    this.clearSwitchPromoExpiry();
     this.endSession();
     this.unsubscribeEntitlement?.();
     this.unsubscribeEntitlement = null;
@@ -1252,6 +1407,8 @@ export class UnifiedSettings {
     replaceRawI18nKeyPlaceholders(this.overlay, t);
     const statusLine = this.overlay.querySelector('.upgrade-pro-status-line');
     if (statusLine) statusLine.textContent = this.planStatusLine(getSubscription());
+    // The healer only knows the offer line's template; rebuild it with its prices.
+    if (this.overlay.querySelector('.upgrade-pro-offer-line')) this.replaceUpgradeSection();
     // The deletion dialog sits on document.body, outside the overlay.
     if (this.deletionDialog) {
       replaceRawI18nKeyPlaceholders(this.deletionDialog, t);
@@ -1431,6 +1588,7 @@ export class UnifiedSettings {
         <ul class="us-list us-signout" role="list">
           <li><button type="button" class="us-row" data-settings-signout><span class="us-row-text"><span class="us-row-title">${escapeHtml(t('settings.signOut'))}</span></span></button></li>
         </ul>
+        ${this.renderAccountDataSection()}
         ${this.renderAccountDeletionSection()}
       `, 'account page; billing and seat sections escape their values'));
       return { enter: () => this.loadAccountSeats(), dispose: () => {} };
@@ -1589,6 +1747,136 @@ export class UnifiedSettings {
       `;
   }
 
+  /**
+   * The in-place Pro Monthly → Pro Yearly switch. Shown to every active Pro
+   * Monthly owner (a cancel-scheduled one gets the server's "resume first"
+   * answer); the offer line only while the promotion runs and its figures
+   * have loaded.
+   */
+  private renderProAnnualSwitch(sub: SubscriptionInfo | null, now: number): string {
+    if (sub?.planKey !== PRO_ANNUAL_SWITCH_SOURCE_PLAN || sub.status !== 'active') return '';
+    const promo = activePromo(now);
+    let offerLine = '';
+    if (promo) {
+      this.scheduleSwitchPromoExpiry(promo);
+      if (this.switchPromoPrices === undefined) this.loadSwitchPromoPrices(promo);
+      const prices = this.switchPromoPrices;
+      // Both go null together when the monthly comparison is unknown or weaker
+      // than the direct discount; the line is then left out.
+      if (prices && prices.savingsVsMonthlyPct !== null && prices.monthlyTotalCents !== null) {
+        const line = buildSwitchPromoLine({
+          listCents: prices.listCents,
+          perMonthCents: prices.perMonthCents,
+          monthlyTotalCents: prices.monthlyTotalCents,
+          savingsVsMonthlyPct: prices.savingsVsMonthlyPct,
+        }, t);
+        offerLine = `<div class="upgrade-pro-offer-line">${escapeHtml(line)}</div>`;
+      }
+    }
+    return `${offerLine}<button type="button" class="switch-to-yearly-btn">${escapeHtml(switchCopy(t).entryLabel)}</button>`;
+  }
+
+  // The switch dialog takes focus. When it is dismissed, focus goes back to
+  // the button that opened it; a re-render may have replaced that button.
+  private focusSwitchToYearlyButton(): void {
+    if (!this.overlay.classList.contains('active')) return;
+    const button = this.overlay.querySelector<HTMLButtonElement>('.switch-to-yearly-btn');
+    if (button?.isConnected) button.focus();
+  }
+
+  // The switch stops applying the code at the end instant, so an open Settings
+  // re-renders then and drops the offer line. Same timer as ProBanner's:
+  // setTimeout clamps at 2^31-1 ms, so an early wake re-schedules.
+  private switchPromoExpiryTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private scheduleSwitchPromoExpiry(promo: PromoCampaign): void {
+    this.clearSwitchPromoExpiry();
+    const delay = Math.min(Math.max(0, promo.endsAtMs - Date.now()), MAX_TIMER_MS);
+    this.switchPromoExpiryTimer = setTimeout(() => {
+      this.switchPromoExpiryTimer = null;
+      if (!this.overlay.classList.contains('active')) return;
+      if (Date.now() < promo.endsAtMs) {
+        this.scheduleSwitchPromoExpiry(promo);
+        return;
+      }
+      this.replaceUpgradeSection();
+    }, delay);
+  }
+
+  private clearSwitchPromoExpiry(): void {
+    if (this.switchPromoExpiryTimer !== null) clearTimeout(this.switchPromoExpiryTimer);
+    this.switchPromoExpiryTimer = null;
+  }
+
+  // Catalog figures for the offer line, loaded on demand like ProBanner's so
+  // the product facts stay out of this chunk; undefined until settled.
+  private switchPromoPrices: PromoDisplayPrices | null | undefined;
+  private switchPromoPricesLoad: Promise<void> | null = null;
+
+  private loadSwitchPromoPrices(promo: PromoCampaign): void {
+    this.switchPromoPricesLoad ??= import('../../shared/product-facts.generated.json')
+      .then((module) => {
+        const plans = (module.default ?? module).plans as Array<{ planKey: string; price: number | null }>;
+        const priceOf = (planKey: string) => plans.find((plan) => plan.planKey === planKey)?.price ?? null;
+        this.switchPromoPrices = promoDisplayPrices(promo, priceOf(promo.planKey), priceOf(promo.monthlyPlanKey));
+      })
+      .catch(() => {
+        this.switchPromoPrices = null;
+      })
+      .then(() => this.replaceUpgradeSection());
+  }
+
+  /**
+   * The in-place Pro → Pro Business upgrade, for every active owner of a plan
+   * the server upgrades (a cancel-scheduled one gets the server's "resume
+   * first" answer). Before this entry, the only way in was starting a Pro
+   * Business checkout while already on Pro. English only, like its dialog.
+   */
+  private renderProBusinessUpgrade(sub: SubscriptionInfo | null): string {
+    if (sub === null || !IN_PLACE_UPGRADE_SOURCE_PLANS.has(sub.planKey) || sub.status !== 'active') return '';
+    const button = `<button type="button" class="upgrade-to-pro-business-btn">${escapeHtml(UPGRADE_ENTRY_LABEL)}</button>`;
+    const nudge = getCorporateUpgradeNudge(sub, getAuthState().user?.email);
+    if (!nudge) return button;
+    return `
+      <div class="upgrade-corporate-callout" data-corporate-upgrade-nudge="${escapeHtml(nudge.domain)}">
+        <div class="upgrade-corporate-callout-title">${escapeHtml(corporateUpgradeHeading(nudge.domain))}</div>
+        <div class="upgrade-corporate-callout-desc">${escapeHtml(CORPORATE_UPGRADE_DESC)}</div>
+        ${button}
+        <div class="upgrade-corporate-callout-team">${escapeHtml(CORPORATE_TEAM_SEATS_PREFIX)} <a class="upgrade-corporate-team-link" href="${WEB_APP_ORIGIN}/pro#pricing" target="_blank" rel="noopener">${escapeHtml(CORPORATE_TEAM_SEATS_LINK_LABEL)}</a></div>
+      </div>
+    `;
+  }
+
+  // The upgrade dialog takes focus; on dismissal it goes back to the button,
+  // which a re-render may have replaced.
+  private focusUpgradeToProBusinessButton(): void {
+    if (!this.overlay.classList.contains('active')) return;
+    const button = this.overlay.querySelector<HTMLButtonElement>('.upgrade-to-pro-business-btn');
+    if (button?.isConnected) button.focus();
+  }
+
+  /**
+   * The in-place individual Pro → API Starter switch, for every active owner
+   * of a plan the server switches (a cancel-scheduled one gets the server's
+   * "resume first" answer). English only, like the switch dialog it opens.
+   */
+  private renderApiStarterSwitch(sub: SubscriptionInfo | null): string {
+    if (!this.ownsApiStarterSwitchSource(sub)) return '';
+    return `<button type="button" class="switch-to-api-starter-btn">${escapeHtml(API_SWITCH_ENTRY_LABEL)}</button>`;
+  }
+
+  private ownsApiStarterSwitchSource(sub: SubscriptionInfo | null = getSubscription()): boolean {
+    return sub !== null && API_STARTER_SWITCH_SOURCE_PLANS.has(sub.planKey) && sub.status === 'active';
+  }
+
+  // The switch dialog takes focus; on dismissal it goes back to the button,
+  // which a re-render may have replaced.
+  private focusSwitchToApiStarterButton(): void {
+    if (!this.overlay.classList.contains('active')) return;
+    const button = this.overlay.querySelector<HTMLButtonElement>('.switch-to-api-starter-btn');
+    if (button?.isConnected) button.focus();
+  }
+
   private renderUpgradeSection(): string {
     // Non-Dodo premium (API key / tester key / Clerk pro role without a
     // Convex subscription): neither "Upgrade" nor "Manage Billing" is
@@ -1611,6 +1899,22 @@ export class UnifiedSettings {
           <div class="upgrade-pro-title">${escapeHtml(t('components.billingState.resubscribe'))}: ${escapeHtml(planName)}</div>
           <div class="upgrade-pro-desc">${escapeHtml(t('components.billingState.lapsedDesc'))}</div>
           <a class="upgrade-pro-cta-link" href="${WEB_APP_ORIGIN}${getReactivationHref(sub?.planKey)}" target="_blank" rel="noopener">${escapeHtml(t('components.billingState.resubscribe'))} →</a>
+        </div>
+      `;
+    }
+    // A failed renewal past its access grace: Pro is paused, but the
+    // subscription still blocks a new checkout while Dodo retries the card, so
+    // "Upgrade to Pro" below would end at a duplicate-subscription 409. The
+    // fix is updating the card in the billing portal.
+    if (billingState === 'on_hold' && sub && !isEntitled()) {
+      return `
+        <div class="upgrade-pro-section upgrade-pro-paused" data-billing-state="on_hold" data-billing-tone="attention">
+          <div style="display:flex;align-items:center;gap:8px;margin-bottom:8px;">
+            <span class="upgrade-pro-tone-dot"></span>
+            <span class="upgrade-pro-plan-name">${escapeHtml(sub.displayName ?? 'Pro')}</span>
+          </div>
+          <div class="upgrade-pro-desc">${escapeHtml(t('components.billingState.onHoldDesc'))}</div>
+          <button class="manage-billing-btn manage-billing-btn-primary">${escapeHtml(t('components.billingState.updatePayment'))}</button>
         </div>
       `;
     }
@@ -1660,6 +1964,9 @@ export class UnifiedSettings {
           </div>
           ${statusLine ? `<div class="upgrade-pro-status-line">${escapeHtml(statusLine)}</div>` : ''}
           ${sub?.planKey === 'api_starter' ? `<button class="upgrade-to-business-btn" style="margin-right:8px;">${escapeHtml(t('settings.account.upgradeToBusiness'))}</button>` : ''}
+          ${this.renderProAnnualSwitch(sub, now)}
+          ${this.renderProBusinessUpgrade(sub)}
+          ${this.renderApiStarterSwitch(sub)}
           ${hasOwnSubscription ? `<button class="manage-billing-btn">${escapeHtml(t('components.billingState.manageBilling'))}</button>` : ''}
         </div>
         ${hasOwnSubscription ? `<div id="usBusinessSeats">${this.businessSeatsSection.renderContent()}</div>` : ''}
@@ -1687,6 +1994,43 @@ export class UnifiedSettings {
         <button class="upgrade-pro-cta">${escapeHtml(t('premium.upgradeToPro'))}</button>
       </div>
     `;
+  }
+
+  private renderAccountDataSection(): string {
+    return `
+      <section class="account-data-zone" data-account-data>
+        <h3 class="account-data-title">${escapeHtml(t('settings.account.dataExport.heading'))}</h3>
+        <p class="account-data-desc">${escapeHtml(t('settings.account.dataExport.desc'))}</p>
+        <button type="button" class="account-data-btn" data-download-account-data${this.accountDataBusy ? ' disabled' : ''}>${escapeHtml(this.accountDataButtonLabel())}</button>
+      </section>
+    `;
+  }
+
+  private accountDataButtonLabel(): string {
+    return t(this.accountDataBusy ? 'settings.account.dataExport.preparing' : 'settings.account.dataExport.button');
+  }
+
+  /** Settings can be closed and reopened mid-download, so update whichever button is mounted now. */
+  private syncAccountDataButton(): void {
+    const button = this.overlay.querySelector<HTMLButtonElement>('[data-download-account-data]');
+    if (!button) return;
+    button.disabled = this.accountDataBusy;
+    button.textContent = this.accountDataButtonLabel();
+  }
+
+  private async downloadAccountData(): Promise<void> {
+    if (this.accountDataBusy) return;
+    this.accountDataBusy = true;
+    this.syncAccountDataButton();
+    try {
+      await downloadOwnAccountExport();
+    } catch (err) {
+      console.warn('[settings] account data export failed', err);
+      showToast(t('settings.account.dataExport.failed'));
+    } finally {
+      this.accountDataBusy = false;
+      this.syncAccountDataButton();
+    }
   }
 
   private renderAccountDeletionSection(): string {
@@ -1898,7 +2242,7 @@ export class UnifiedSettings {
   private getAvailablePanelCategories(): Array<{ key: string; label: string }> {
     return [
       { key: 'all', label: t('header.sourceRegionAll') },
-      ...getVariantPanelCategories(this.config.getPanelSettings(), SITE_VARIANT)
+      ...getVariantPanelCategories(this.config.getPanelSettings(), SITE_VARIANT, { includeDisabled: true })
         .map(({ key, labelKey }) => ({ key, label: t(labelKey) })),
     ];
   }
@@ -1907,6 +2251,12 @@ export class UnifiedSettings {
   private listedPanelEntries(): Array<[string, PanelConfig]> {
     return Object.entries(this.draftPanelSettings)
       .filter(([key]) => (key !== 'runtime-config' || this.config.isDesktopApp) && !key.startsWith('cw-'));
+  }
+
+  // Preserve saved config for dynamic cw-* panels; unknown keys should not
+  // collapse to getEffectivePanelConfig's disabled synthetic fallback.
+  private resolvePanel(key: string, panel: PanelConfig): PanelConfig {
+    return ALL_PANELS[key] ? getEffectivePanelConfig(key, SITE_VARIANT) : panel;
   }
 
   private getVisiblePanelEntries(): Array<[string, PanelConfig]> {
@@ -1925,11 +2275,12 @@ export class UnifiedSettings {
 
     if (this.panelFilter) {
       const lower = this.panelFilter.toLowerCase();
-      entries = entries.filter(([key, panel]) =>
-        key.toLowerCase().includes(lower) ||
-        panel.name.toLowerCase().includes(lower) ||
-        this.config.getLocalizedPanelName(key, panel.name).toLowerCase().includes(lower)
-      );
+      entries = entries.filter(([key, panel]) => {
+        const name = this.resolvePanel(key, panel).name ?? panel.name;
+        return key.toLowerCase().includes(lower) ||
+          name.toLowerCase().includes(lower) ||
+          this.config.getLocalizedPanelName(key, name).toLowerCase().includes(lower);
+      });
     }
 
     return entries;
@@ -1955,9 +2306,7 @@ export class UnifiedSettings {
     const panelFontScaleLabel = t('preferences.panelFontScale', { defaultValue: 'Text size' });
     const followGlobalFontScaleLabel = t('preferences.followGlobalFontScale', { defaultValue: 'Use global' });
     setTrustedHtml(container, trustedHtml(entries.map(([key, panel]) => {
-      // Preserve saved config for dynamic cw-* panels; unknown keys should not
-      // collapse to getEffectivePanelConfig's disabled synthetic fallback.
-      const resolvedPanel = ALL_PANELS[key] ? getEffectivePanelConfig(key, SITE_VARIANT) : panel;
+      const resolvedPanel = this.resolvePanel(key, panel);
       const entitled = isPanelEntitled(key, resolvedPanel, pro);
       const locked = !entitled;
       const changed = !locked && this.isPanelDraftChanged(key, panel, savedSettings);
@@ -1993,7 +2342,8 @@ export class UnifiedSettings {
     );
     for (const key of Object.keys(ALL_PANELS)) {
       if (!(key in cloned)) {
-        cloned[key] = { ...getEffectivePanelConfig(key, SITE_VARIANT), enabled: isPanelInVariantDefaults(key) };
+        const config = getEffectivePanelConfig(key, SITE_VARIANT);
+        cloned[key] = { ...config, enabled: isPanelInVariantDefaults(key) && config.enabled };
       }
     }
     return cloned;
@@ -2007,7 +2357,7 @@ export class UnifiedSettings {
   private getSavedPanelEnabled(key: string, savedSettings: Record<string, PanelConfig>): boolean {
     const savedPanel = savedSettings[key];
     if (savedPanel) return savedPanel.enabled;
-    return Boolean(ALL_PANELS[key]) && isPanelInVariantDefaults(key);
+    return Boolean(ALL_PANELS[key]) && isPanelInVariantDefaults(key) && getEffectivePanelConfig(key, SITE_VARIANT).enabled;
   }
 
   private getSavedPanelFontScale(
@@ -2040,7 +2390,7 @@ export class UnifiedSettings {
     // collapse to getEffectivePanelConfig's disabled synthetic fallback.
     const resolvedPanel = ALL_PANELS[key] ? getEffectivePanelConfig(key, SITE_VARIANT) : panel;
     if (!panel.enabled && !isPanelEntitled(key, resolvedPanel, isProUser())) return;
-    if (!panel.enabled && !isProUser() && isFreePanelCapCounted(key)) {
+    if (!panel.enabled && !isProUser() && isFreePanelCapCounted(key, resolvedPanel)) {
       const enabledCount = countFreePanelCapUsage(this.draftPanelSettings);
       if (enabledCount >= FREE_MAX_PANELS) {
         showToast(t('modals.settingsWindow.freePanelLimit', { max: String(FREE_MAX_PANELS) }));
@@ -2187,7 +2537,7 @@ export class UnifiedSettings {
 
     const disabled = this.config.getDisabledSources();
     const allSources = this.config.getAllSourceNames();
-    const enabledTotal = allSources.length - disabled.size;
+    const enabledTotal = allSources.filter(name => !disabled.has(name)).length;
 
     counter.textContent = t('header.sourcesEnabled', { enabled: String(enabledTotal), total: String(allSources.length) });
   }
@@ -2371,6 +2721,16 @@ export class UnifiedSettings {
       // precedent as handleUpgradeClick); its no-customer outcome surfaces the
       // support path for a subscription managed outside Dodo.
       if (isEntitled()) {
+        // An individual Pro owner moves to API Starter in place instead.
+        if (notice.upgradeTargetPlanKey === 'api_starter' && this.ownsApiStarterSwitchSource()) {
+          import('@/services/checkout')
+            .then((m) => m.startApiStarterSwitch())
+            .then((outcome) => {
+              if (outcome === 'not-switchable') showToast(API_SWITCH_UNAVAILABLE_BODY);
+            })
+            .catch(() => showToast(API_SWITCH_UNAVAILABLE_BODY));
+          return;
+        }
         const reservedWin = prereserveBillingPortalTab();
         void openBillingPortal(reservedWin).then((result) => {
           // The portal session exists but no window opened (native handoff
@@ -2411,7 +2771,7 @@ export class UnifiedSettings {
     const apiKeyInput = this.overlay.querySelector<HTMLInputElement>('[data-api-keys-host] .api-keys-name-input');
     if (apiKeyInput) {
       apiKeyInput.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') void this.handleCreateApiKey();
+        if (e.key === 'Enter' && !isImeEnter(e)) void this.handleCreateApiKey();
       });
     }
 
@@ -2468,6 +2828,35 @@ export class UnifiedSettings {
     return this.apiKeys.filter(k => !k.revokedAt).length;
   }
 
+  private sharedKeyCreateErrorMessage(raw: string): string | null {
+    if (raw === 'service_unavailable') {
+      return 'Key creation is temporarily unavailable. Wait a few seconds and try again — if you use a VPN or proxy, switching routes can also help.';
+    }
+    if (raw === 'unauthenticated') {
+      return 'Your session expired. Refresh the page or sign in again, then try creating the key again.';
+    }
+    if (raw === 'Too many requests') {
+      return 'Too many key creation attempts. Wait a few minutes and try again.';
+    }
+    if (raw.includes('ACCOUNT_DELETION_IN_PROGRESS')) {
+      return 'Keys cannot be created while account deletion is in progress.';
+    }
+    return null;
+  }
+
+  private apiKeyErrorMessage(err: unknown): string {
+    const raw = err instanceof Error ? err.message : '';
+    const shared = this.sharedKeyCreateErrorMessage(raw);
+    if (shared) return shared;
+    if (raw.includes('KEY_LIMIT_REACHED')) {
+      return 'Maximum of 5 active keys reached. Revoke an existing key first.';
+    }
+    if (raw.includes('API_ACCESS_REQUIRED')) {
+      return 'API keys require an API access subscription (API Starter or higher).';
+    }
+    return raw || 'Failed to create key';
+  }
+
   private desktopKeyErrorMessage(err: unknown): string {
     const data = (err as { data?: unknown } | null)?.data;
     const raw = typeof data === 'string' ? data : err instanceof Error ? err.message : '';
@@ -2484,6 +2873,8 @@ export class UnifiedSettings {
     if (raw.includes('INVALID_API_KEY_SCOPES')) {
       return 'Desktop keys cannot have API scopes.';
     }
+    const shared = this.sharedKeyCreateErrorMessage(raw);
+    if (shared) return shared;
     return raw || 'Failed to create desktop key';
   }
 
@@ -2573,6 +2964,7 @@ export class UnifiedSettings {
     host.addEventListener('keydown', (e) => {
       if (e.key === 'Enter' && (e.target as HTMLElement).matches('[data-selfhost-key-input]')) {
         e.preventDefault();
+        if (isImeEnter(e)) return;
         void this.saveSelfHostKeyFromForm();
       }
     });
@@ -2803,15 +3195,10 @@ export class UnifiedSettings {
       await this.loadApiKeys();
     } catch (err) {
       if (!this.isAccountRequestCurrent(request)) return;
-      const msg = err instanceof Error ? err.message : 'Failed to create key';
       // Desktop codes first: DESKTOP_KEY_LIMIT_REACHED contains KEY_LIMIT_REACHED.
       this.apiKeysError = desktop
         ? this.desktopKeyErrorMessage(err)
-        : msg.includes('KEY_LIMIT_REACHED')
-        ? 'Maximum of 5 active keys reached. Revoke an existing key first.'
-        : msg.includes('API_ACCESS_REQUIRED')
-        ? 'API keys require an API access subscription (API Starter or higher).'
-        : msg;
+        : this.apiKeyErrorMessage(err);
       this.renderApiKeysError();
     } finally {
       if (this.isAccountRequestCurrent(request)) {
@@ -2961,7 +3348,7 @@ export class UnifiedSettings {
     const input = this.overlay.querySelector<HTMLInputElement>('.embed-keys-name-input');
     if (!input) return;
     input.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') void this.handleCreateEmbedKey();
+      if (e.key === 'Enter' && !isImeEnter(e)) void this.handleCreateEmbedKey();
     });
   }
 
@@ -2998,8 +3385,10 @@ export class UnifiedSettings {
         </div>
         <div class="embed-keys-create-form">
           <input type="text" class="embed-keys-name-input" placeholder="Key name (e.g. marketing-site)" aria-label="Embed key name" maxlength="64" />
+          <textarea class="embed-keys-origins-input" rows="2" placeholder="Allowed websites, e.g. https://www.example.com" aria-label="Websites allowed to use this embed key" aria-describedby="usEmbedKeysOriginsHint" maxlength="1000" autocomplete="off" spellcheck="false"></textarea>
           <button class="btn btn-primary embed-keys-create-btn" ${this.embedKeyCreating ? 'disabled' : ''}>${this.embedKeyCreating ? 'Creating...' : 'Create Embed Key'}</button>
         </div>
+        <p class="embed-keys-origins-hint" id="usEmbedKeysOriginsHint">List the websites that will show your embed, one per line or separated by commas. Paid panels then load only on those sites. Leave it blank to allow any website. You cannot edit the list later; create a new key and revoke the old one.</p>
         <div class="embed-keys-created-banner" id="usEmbedKeysBanner" style="display:none;"></div>
         <div class="embed-keys-error" id="usEmbedKeysError" style="display:none;"></div>
         <div class="embed-keys-list" id="usEmbedKeysList">
@@ -3036,6 +3425,16 @@ export class UnifiedSettings {
     const btn = this.overlay.querySelector<HTMLButtonElement>('.embed-keys-create-btn');
     const name = input?.value.trim();
     if (!name || !input || !btn) return;
+    let allowedOrigins: string[];
+    try {
+      allowedOrigins = parseEmbedAllowedOrigins(
+        this.overlay.querySelector<HTMLTextAreaElement>('.embed-keys-origins-input')?.value ?? '',
+      );
+    } catch (err) {
+      this.embedKeysError = err instanceof Error ? err.message : 'Check the allowed websites.';
+      this.renderEmbedKeysError();
+      return;
+    }
     const request = this.captureAccountRequest();
     if (!request) return;
 
@@ -3047,11 +3446,12 @@ export class UnifiedSettings {
     this.hideEmbedKeysBanner();
 
     try {
-      const result = await createEmbedKey(name);
+      const result = await createEmbedKey(name, allowedOrigins);
       if (!this.isAccountRequestCurrent(request)) return;
       this.newlyCreatedEmbedKey = result.key;
-      const currentInput = this.overlay.querySelector<HTMLInputElement>('.embed-keys-name-input');
-      if (currentInput) currentInput.value = '';
+      for (const field of this.overlay.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('.embed-keys-name-input, .embed-keys-origins-input')) {
+        field.value = '';
+      }
       this.showEmbedKeysCreatedBanner(result.key);
       await this.loadEmbedKeys();
     } catch (err) {
@@ -3061,6 +3461,10 @@ export class UnifiedSettings {
         ? 'Maximum of 5 active embed keys reached. Revoke an existing key first.'
         : msg.includes('EMBED_ACCESS_REQUIRED')
         ? 'Embed keys require an active paid plan.'
+        : msg.includes('INVALID_ORIGIN')
+        ? 'Enter each allowed website as https://example.com.'
+        : msg.includes('TOO_MANY_ORIGINS')
+        ? 'An embed key can list at most 10 websites.'
         : msg;
       this.renderEmbedKeysError();
     } finally {
@@ -3162,6 +3566,9 @@ export class UnifiedSettings {
             ${isRevoked ? `<span class="embed-keys-item-revoked-badge">Revoked ${formatDate(k.revokedAt!)}</span>` : ''}
           </div>
           ${!isRevoked ? `<button class="btn btn-ghost embed-keys-revoke-btn" data-key-id="${escapeHtml(k.id)}">Revoke</button>` : ''}
+          <div class="embed-keys-item-origins">${k.allowedOrigins?.length
+            ? `Only on ${k.allowedOrigins.map(escapeHtml).join(', ')}`
+            : 'Any website'}</div>
         </div>
       `;
     };

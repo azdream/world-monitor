@@ -108,7 +108,7 @@ paths:
                     description: API access requires an active subscription (the API key's subscription is inactive or expired).
                     headers:
                         X-Billing-Verification:
-                            description: Present when the 403 is a billing-provider-confirmed subscription lapse (value subscription_lapsed, matching the body `code`).
+                            description: Present when the 403 is a provider-confirmed billing denial; same value as the body `code`.
                             schema:
                                 type: string
                     content:
@@ -278,7 +278,8 @@ components:
                     type: string
                     enum:
                         - subscription_lapsed
-                    description: Machine-readable denial code, present when the 403 is a billing-provider-confirmed subscription lapse (mirrored in the X-Billing-Verification response header).
+                        - payment_failed
+                    description: Machine-readable denial code, present when the 403 is a billing-provider-confirmed subscription lapse or payment failure (mirrored in the X-Billing-Verification response header).
                 requiredTier:
                     type: integer
                     format: int32
@@ -418,12 +419,6 @@ components:
                     type: string
                 hqCountry:
                     type: string
-            description: |-
-                Field vocabularies and the decision-window heuristic are documented in
-                 docs/panels/drug-pipeline.mdx; comments here are kept short because each one
-                 is emitted into the size-budgeted public OpenAPI bundle. Query parameters
-                 are the exception: tests/generated-api-description-guard.test.mjs requires
-                 each one to carry a description.
         PipelineFacetCount:
             type: object
             properties:

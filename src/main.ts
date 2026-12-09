@@ -2,18 +2,20 @@ import './styles/base-layer.css';
 import './bootstrap/zod-csp';
 import './bootstrap/abort-signal-fallbacks';
 import './bootstrap/dom-fallbacks';
-import { initPwaInstall } from '@/services/pwa-install';
+import { initPwaInstall } from '@/services/pwa-install-init';
 import { SITE_VARIANT } from '@/config/variant';
 import { installLcpAttributionDebug } from '@/bootstrap/lcp-attribution';
 import { markLcpDebug } from '@/utils/lcp-debug';
 import { registerWebMcpTools, type WebMcpAppBindings } from '@/services/webmcp';
 import { safeStorageRemove } from '@/utils/safe-storage';
-import { enqueueSentryCall, installPreInitErrorQueue, scheduleSentryInit } from '@/bootstrap/sentry-defer';
+import { addSentryEventProcessor, enqueueSentryCall, installPreInitErrorQueue, scheduleSentryInit } from '@/bootstrap/sentry-defer';
+import { tagEventWithPlan } from '@/services/sentry-plan-tags';
 import { renderBootFailureScreen } from '@/bootstrap/boot-failure';
+import { activateDeferredDashboardStyles } from '@/bootstrap/dashboard-styles';
 import { registerClsReporting } from '@/bootstrap/cls-report';
 import { registerInpReporting } from '@/bootstrap/inp-report';
 import { registerLcpReporting } from '@/bootstrap/lcp-report';
-import { initVercelAnalytics, stripSensitiveParamsFromUrl } from '@/bootstrap/secondary-startup';
+import { initAnalytics, initVercelAnalytics, stripSensitiveParamsFromUrl, trackContentHandoff } from '@/bootstrap/secondary-startup';
 import { loadVariantThemeStylesheet } from '@/bootstrap/variant-theme';
 import { installUtmInterceptor } from './utils/utm';
 import { captureContentAttributionFromUrl } from '../shared/content-attribution';
@@ -32,24 +34,10 @@ if (SITE_VARIANT === 'happy') {
   void loadVariantThemeStylesheet('happy', () => import('./styles/happy-theme.css'));
 }
 
-// Activate the deferred dashboard app stylesheet. The build
-// (deferDashboardStylesheetLinks in vite.config.ts) emits the large dashboard
-// CSS as <link media="print" data-wm-deferred-style="dashboard"> + a <noscript>
-// blocking copy, so it does not block first paint; flipping media to "all" here
-// applies it once main.js runs. The selector below MUST stay in lockstep with
-// the attribute/value the build writes (data-wm-deferred-style="dashboard" +
-// media="print"). No-JS users get the <noscript> fallback; if main.js fails to
-// execute (e.g. an /assets 404 after a redeploy) the wm-sw-nuke handler in
-// index.html reloads. Kept as the first body statement so it runs before the
-// rest of startup.
-function activateDeferredDashboardStyles(): void {
-  document
-    .querySelectorAll<HTMLLinkElement>('link[data-wm-deferred-style="dashboard"][media="print"]')
-    .forEach((link) => {
-      link.media = 'all';
-    });
-}
-
+// Apply the deferred dashboard stylesheet (see bootstrap/dashboard-styles.ts).
+// If main.js fails to execute (e.g. an /assets 404 after a redeploy) the
+// wm-sw-nuke handler in index.html reloads. Kept as the first body statement so
+// it runs before the rest of startup.
 activateDeferredDashboardStyles();
 installLcpAttributionDebug();
 
@@ -60,6 +48,8 @@ installLcpAttributionDebug();
 // the actual SDK load via requestIdleCallback. The init options + SDK ship in
 // the deferred sentry-*.js chunk, not the main entry.
 installPreInitErrorQueue();
+// Tags every event with the viewer's plan; registered before the queue drains, so queued reports carry it too.
+addSentryEventProcessor(tagEventWithPlan);
 scheduleSentryInit();
 
 // Report field INP attribution to Sentry (through the deferred-Sentry queue) so
@@ -569,14 +559,14 @@ import { initMetaTags } from '@/services/meta-tags';
 import { installFetchFailureAttribution } from '@/services/fetch-failure-attribution';
 import { installRuntimeFetchPatch, installWebApiRedirect } from '@/services/runtime';
 import { primeBootstrapFastTier } from '@/services/bootstrap-prefetch';
+import { primeFirstHeadlines } from '@/services/first-headlines-prefetch';
 import { isDesktopRuntime } from '@/services/desktop-runtime';
-import { loadDesktopSecrets } from '@/services/runtime-config';
 import { applyStoredTheme } from '@/utils/theme-manager';
 import { applyDeviceTierClass } from '@/utils/device-tier';
 import { applyFont } from '@/services/font-settings';
 import { applyFontScale, FONT_SCALE_STORAGE_KEY } from '@/services/font-scale-settings';
-import { initAnalytics, rememberLandingUtm, trackContentHandoff } from '@/services/analytics';
-import { installChunkReloadGuard, readChunkModule } from '@/bootstrap/chunk-reload';
+import { rememberLandingUtm } from '@/services/landing-utm';
+import { installChunkReloadGuard, readChunkModule, stripChunkReloadParamFromUrl } from '@/bootstrap/chunk-reload';
 import { initDebugBearRum } from '@/bootstrap/debugbear-rum';
 import { installStaleBundleCheck } from '@/bootstrap/stale-bundle-check';
 import { installBetaConsoleToggle } from '@/bootstrap/beta-console-toggle';
@@ -586,6 +576,7 @@ import { scheduleAfterFirstPaint } from '@/utils/after-paint';
 // Auto-reload once per build on stale chunk 404s after deployment (Vite fires
 // `vite:preloadError` for failed dynamic imports and modulepreloads).
 installChunkReloadGuard(__BUILD_HASH__);
+stripChunkReloadParamFromUrl();
 
 // First-touch agent link (`?ref=agent-claude`). Read before App.ts referral
 // capture strips `ref` from the URL; recorded as the sign-up source on the
@@ -618,7 +609,7 @@ if (capturedContentAttribution) {
 // Drop unread secrets (email, license_key) from the live URL before any
 // telemetry vendor initializes.
 stripSensitiveParamsFromUrl();
-void initAnalytics();
+void initAnalytics({ waitForAccountRestore: true });
 initVercelAnalytics();
 initDebugBearRum();
 
@@ -637,11 +628,14 @@ installFetchFailureAttribution();
 installRuntimeFetchPatch();
 // In web production, route RPC calls through api.worldmonitor.app (Cloudflare edge).
 installWebApiRedirect();
-// Force-reload tabs running a stale bundle (catches the class of bug where
-// users keep a tab open across a wire-shape change). Skips when build-hash
-// is the 'dev' marker.
+// Update tabs running a stale bundle. A deploy that changes CLIENT_COMPAT
+// force-reloads them (the class of bug where users keep a tab open across a
+// wire-shape change); any other deploy waits until the tab is hidden and
+// quiet. Skips when build-hash is the 'dev' marker.
 installStaleBundleCheck();
-loadDesktopSecrets().catch(() => {});
+if (isDesktopRuntime()) {
+  void import('@/services/runtime-config').then((m) => m.loadDesktopSecrets()).catch(() => {});
+}
 
 // Apply stored theme preference before app initialization (safety net for inline script)
 applyStoredTheme();
@@ -699,6 +693,7 @@ if (urlParams.get('settings') === '1') {
 } else {
   // Start the first dashboard data now instead of after the App chunk loads.
   primeBootstrapFastTier();
+  primeFirstHeadlines();
   installUtmInterceptor();
   let resolveBindings!: (bindings: WebMcpAppBindings) => void;
   let rejectBindings!: (error: unknown) => void;

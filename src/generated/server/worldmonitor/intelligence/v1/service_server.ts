@@ -1079,6 +1079,7 @@ export interface CountryPortActivityResponse {
   fetchedAt: string;
   available: boolean;
   stale: boolean;
+  dataAsOf: string;
 }
 
 export interface PortActivityEntry {
@@ -1092,6 +1093,8 @@ export interface PortActivityEntry {
   exportTankerDwt: number;
   anomalySignal: boolean;
   prevTankerCalls30d?: number;
+  importTankerTonnes: number;
+  exportTankerTonnes: number;
 }
 
 export interface GetChinaDecisionSignalsRequest {
@@ -1369,6 +1372,7 @@ export interface GetIntelTimelineRequest {
   to: number;
   limit: number;
   cursor?: string;
+  region?: string;
 }
 
 export interface GetIntelTimelineResponse {
@@ -3092,6 +3096,7 @@ export function createIntelligenceServiceRoutes(
             to: Number(params.get("to") ?? "0"),
             limit: Number(params.get("limit") ?? "0"),
             cursor: params.get("cursor") ?? "",
+            region: params.get("region") ?? "",
           };
           if (options?.validateRequest) {
             const bodyViolations = options.validateRequest("getIntelTimeline", body);

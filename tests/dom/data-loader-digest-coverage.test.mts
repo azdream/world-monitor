@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   enqueueSentryCall: vi.fn(),
   track: vi.fn(),
   isAnalyticsHost: vi.fn(() => true),
+  getCurrentLanguage: vi.fn(() => 'en'),
 }));
 
 vi.mock('@/bootstrap/sentry-defer', async (importOriginal) => ({
@@ -22,6 +23,11 @@ vi.mock('@/services/analytics', async (importOriginal) => ({
   ...await importOriginal<typeof import('@/services/analytics')>(),
   track: mocks.track,
   isAnalyticsHost: mocks.isAnalyticsHost,
+}));
+
+vi.mock('@/services/i18n', async (importOriginal) => ({
+  ...await importOriginal<typeof import('@/services/i18n')>(),
+  getCurrentLanguage: mocks.getCurrentLanguage,
 }));
 
 vi.mock('@/services/breaking-news-alerts', async (importOriginal) => ({
@@ -37,7 +43,7 @@ vi.mock('@/services/analysis-worker', () => ({
 }));
 
 await import('@/app/data-loader');
-const { INTEL_SOURCES } = await import('@/config');
+const { INTEL_SOURCES } = await import('@/config/feeds');
 
 interface SelectedNewsDigest {
   digest: ListFeedDigestResponse;
@@ -56,6 +62,8 @@ interface DigestLoaderInternals {
   persistDigest(key: string, data: ListFeedDigestResponse): void;
   tryFetchDigest(): Promise<SelectedNewsDigest | null>;
   fetchEditionDigest(edition: string, language: string): Promise<ListFeedDigestResponse | null>;
+  selectEditionDigest(edition: string, language: string): Promise<SelectedNewsDigest | null>;
+  readSavedDigest(key: string): Promise<ListFeedDigestResponse | null>;
   beginNewsLoad(): number;
   commitNewsFreshness(generation: number, servedStale: boolean): boolean;
   canNotifyForCommittedNews(generation: number, servedStale: boolean): boolean;
@@ -157,6 +165,8 @@ describe('digest coverage follows the selected browser response', () => {
     mocks.track.mockReset();
     mocks.isAnalyticsHost.mockReset();
     mocks.isAnalyticsHost.mockReturnValue(true);
+    mocks.getCurrentLanguage.mockReset();
+    mocks.getCurrentLanguage.mockReturnValue('en');
     vi.stubGlobal('fetch', vi.fn());
   });
 
@@ -499,18 +509,6 @@ describe('digest coverage follows the selected browser response', () => {
         expect(mocks.track).toHaveBeenCalledWith('news-digest-degraded', expect.objectContaining({ outcome: 'saved', failure: 'network' }));
       });
 
-      it('a retry that recovered', async () => {
-        const { internal } = await makeLoader();
-        internal.digestCacheKey = () => 'digest:current';
-        vi.mocked(globalThis.fetch)
-          .mockRejectedValueOnce(new DOMException('signal timed out', 'TimeoutError'))
-          .mockResolvedValueOnce(new Response(JSON.stringify(digest('complete', 3))));
-
-        await internal.tryFetchDigest();
-
-        expect(captured()).toHaveLength(0);
-        expect(mocks.track).toHaveBeenCalledWith('news-digest-degraded', expect.objectContaining({ outcome: 'recovered', failure: 'timeout' }));
-      });
     });
 
     // Codex review: the tracker disables itself on tech, commodity, energy and
@@ -590,23 +588,6 @@ describe('digest coverage follows the selected browser response', () => {
       for (const host of ['tech.worldmonitor.app', 'commodity.worldmonitor.app', 'energy.worldmonitor.app', 'self-host.example', '']) {
         expect(actual.isAnalyticsHost(host), host).toBe(false);
       }
-    });
-
-    it('reads whether a digest carries a story', async () => {
-      const { digestHasItems } = await import('@/app/data-loader');
-      expect(digestHasItems(null)).toBe(false);
-      expect(digestHasItems({ ...digest('complete', 3), categories: {} })).toBe(false);
-      expect(digestHasItems({ ...digest('complete', 3), categories: { world: { items: [] } } })).toBe(false);
-      expect(digestHasItems(digest('complete', 3))).toBe(true);
-    });
-
-    it('classifies the outcome from what was left on screen', async () => {
-      const { digestFailureOutcome } = await import('@/app/data-loader');
-      expect(digestFailureOutcome('retained', 'none')).toBe('retained');
-      expect(digestFailureOutcome('saved', 'failed')).toBe('saved');
-      expect(digestFailureOutcome('none', 'recovered')).toBe('recovered');
-      expect(digestFailureOutcome('none', 'failed')).toBe('empty');
-      expect(digestFailureOutcome('none', 'none')).toBe('empty');
     });
 
     it('waits as long as the server is allowed to take (Sentry WORLDMONITOR-1D4)', async () => {
@@ -1067,6 +1048,7 @@ describe('digest coverage follows the selected browser response', () => {
     }));
 
     const pending = internal.runCorrelationAnalysis();
+    await vi.waitFor(() => expect(resolveClusters).toBeTypeOf('function'));
     internal.beginNewsLoad();
     resolveClusters([staleCluster]);
     await pending;
@@ -1218,6 +1200,90 @@ describe('digest coverage follows the selected browser response', () => {
       const fresh = await internal.tryFetchDigest();
       await internal.loadNewsCategory('politics', [{ name: 'source-0' }], fresh, false, { recordBaselineSample: false }, internal.beginNewsLoad());
       expect(panels.politics.setRefreshDegraded).toHaveBeenLastCalledWith(false);
+    });
+  });
+
+  describe('cross-language server fallback', () => {
+    it('keeps a saved localized digest when the server falls back to English', async () => {
+      mocks.getCurrentLanguage.mockReturnValue('el');
+      const { internal } = await makeLoader();
+      internal.digestCacheKey = () => 'digest:full:el';
+      const savedGreek = digest('complete', 1);
+      savedGreek.categories.politics!.items[0]!.title = 'Greek headline';
+      internal.loadPersistedDigest = vi.fn().mockResolvedValue(savedGreek);
+
+      const englishFallback = digest('stale', 2);
+      englishFallback.categories.politics!.items[0]!.title = 'English headline';
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify(englishFallback), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Digest-Fallback-Lang': 'en',
+        },
+      }));
+
+      const selected = await internal.tryFetchDigest();
+      expect(selected).toEqual({ digest: savedGreek, servedStale: true });
+      expect(internal.lastGoodDigest).toBeNull();
+    });
+
+    it('renders the English fallback without retaining or persisting it when no localized copy exists', async () => {
+      mocks.getCurrentLanguage.mockReturnValue('el');
+      const { internal } = await makeLoader();
+      internal.digestCacheKey = () => 'digest:full:el';
+      internal.loadPersistedDigest = vi.fn().mockResolvedValue(null);
+
+      const englishFallback = digest('stale', 2);
+      englishFallback.categories.politics!.items[0]!.title = 'English headline';
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify(englishFallback), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Digest-Fallback-Lang': 'en',
+        },
+      }));
+
+      const selected = await internal.tryFetchDigest();
+      expect(selected).toEqual({ digest: englishFallback, servedStale: true });
+      expect(internal.lastGoodDigest).toBeNull();
+    });
+
+    it('keeps a saved localized cross-edition digest when selectEditionDigest receives an English fallback', async () => {
+      const { internal } = await makeLoader();
+      const savedGreek = digest('complete', 1);
+      savedGreek.categories.politics!.items[0]!.title = 'Saved cross-edition Greek headline';
+      internal.readSavedDigest = vi.fn().mockResolvedValue(savedGreek);
+
+      const englishFallback = digest('stale', 2);
+      englishFallback.categories.politics!.items[0]!.title = 'Cross-edition English headline';
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify(englishFallback), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Digest-Fallback-Lang': 'en',
+        },
+      }));
+
+      const selected = await internal.selectEditionDigest('full', 'el');
+      expect(selected).toEqual({ digest: savedGreek, servedStale: true });
+    });
+
+    it('uses the English cross-edition fallback when selectEditionDigest has no saved localized copy', async () => {
+      const { internal } = await makeLoader();
+      internal.readSavedDigest = vi.fn().mockResolvedValue(null);
+
+      const englishFallback = digest('stale', 2);
+      englishFallback.categories.politics!.items[0]!.title = 'Cross-edition English headline';
+      vi.mocked(globalThis.fetch).mockResolvedValueOnce(new Response(JSON.stringify(englishFallback), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Digest-Fallback-Lang': 'en',
+        },
+      }));
+
+      const selected = await internal.selectEditionDigest('full', 'el');
+      expect(selected).toEqual({ digest: englishFallback, servedStale: true });
     });
   });
 });

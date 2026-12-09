@@ -1,6 +1,51 @@
 'use strict';
 
+const crypto = require('node:crypto');
 const { gateRelayStoryLink } = require('./publisher-link-relay-gate.cjs');
+const NEWS_CATALOG = require('../shared/news-catalog.json');
+const { headlineInOtherLanguage } = require('./headline-language.cjs');
+
+// 7-day retention + 1-day buffer matching shadow:score-log:v5 so the 36-hour-
+// settled pre-classifier loss audit (#11492) sees every alert-pool headline
+// the relay classified even after its 24h `:pool:<variant>` cache key expires.
+const POOL_CLASSIFIED_KEY_PREFIX = 'shadow:alert-pool-classified:v1:';
+const POOL_CLASSIFIED_TTL_SECONDS = 8 * 86_400;
+
+function poolClassifiedDayKey(msOrDay) {
+  const day = typeof msOrDay === 'string' ? msOrDay : new Date(msOrDay).toISOString().slice(0, 10);
+  return `${POOL_CLASSIFIED_KEY_PREFIX}${day}`;
+}
+
+function poolClassifiedField(title) {
+  return crypto.createHash('sha256').update(String(title)).digest('hex').slice(0, 16);
+}
+
+// The relay classifies the English digest, which also carries local-language
+// outlets (fetchInAllLanguages). Their headlines are labelled for the
+// dashboard but must not alert: subscribers got each story once per language.
+// A Google News query in English returns English headlines whatever `lang`
+// routes the feed to, so those keep alerting. `headlineLang` names the
+// language of an outlet kept untagged so the English dashboard shows it.
+const OTHER_LANGUAGE_FEEDS = (() => {
+  const english = new Set();
+  const other = new Set();
+  const inEnglish = feed => feed.headlineLang
+    ? feed.headlineLang === 'en'
+    : !feed.lang || feed.lang === 'en' || /^https:\/\/news\.google\.com\/.*[?&]hl=en\b/.test(feed.url);
+  for (const feed of NEWS_CATALOG.feeds) (inEnglish(feed) ? english : other).add(feed.name);
+  return new Set([...other].filter(name => !english.has(name)));
+})();
+
+/**
+ * True for a candidate that must not alert: the feed is tagged with another
+ * language or the headline reads as one. The pre-classifier loss audit
+ * (scripts/audit-alert-preclassifier-loss.mjs) applies the same rule.
+ * @param {string} source the feed name the digest stamps on its items
+ * @param {string} title
+ */
+function isOtherLanguageCandidate(source, title) {
+  return OTHER_LANGUAGE_FEEDS.has(source) || headlineInOtherLanguage(title);
+}
 
 // #7084: should the relay's digest-derived candidates participate in this
 // classification pass?
@@ -55,29 +100,45 @@ function candidateLinkFor(item, resolveFamily) {
   return gateRelayStoryLink(link, family);
 }
 
-function buildClassifyCandidateMap(digest, xCandidates, variant, now, recencyMs, resolveFamily) {
+// `poolItems` are fresh items the digest's category cap kept off the
+// dashboard (#10978). They follow the served items, so a title in both keeps
+// the served copy and its story tracking. Pool candidates carry `fromPool`.
+function buildClassifyCandidateMap(digest, xCandidates, variant, now, recencyMs, resolveFamily, poolItems = []) {
   const candidates = new Map();
   const oldestAllowedAt = now - recencyMs;
 
   if (!isStaleDigestReplay(digest) && digest?.categories) {
-    for (const bucket of Object.values(digest.categories)) {
-      for (const item of bucket?.items ?? []) {
-        if (!item?.title) continue;
-        if (item.publishedAt && item.publishedAt < oldestAllowedAt) continue;
-        if (!candidates.has(item.title)) {
-          candidates.set(item.title, {
-            source: item.source ?? variant,
-            publishedAt: item.publishedAt ?? now,
-            corroborationCount: item.corroborationCount ?? 1,
-            // #8398: relay-emitted rss_alert events must not carry a link
-            // outside the item's registered publisher set. An unverified
-            // link is blanked; the title still classifies and alerts.
-            link: candidateLinkFor(item, resolveFamily),
-            // When digest story tracking first saw the headline, in any
-            // edition or language. Only for the latency log.
-            ...(item.storyMeta?.firstSeen > 0 ? { firstSeen: Number(item.storyMeta.firstSeen) } : {}),
-          });
-        }
+    // Spread, so a bucket whose items are not a list still throws.
+    const served = Object.values(digest.categories).flatMap(bucket => [...(bucket?.items ?? [])]);
+    const pool = Array.isArray(poolItems) ? poolItems : [];
+    for (const [index, item] of [...served, ...pool].entries()) {
+      if (!item?.title) continue;
+      if (item.publishedAt && item.publishedAt < oldestAllowedAt) continue;
+      // A copy that can alert replaces one that cannot. A served headline
+      // stays served, so it keeps its label key and its place in the summary.
+      // The feed tag can be missing or wrong, and a wire feed mixes languages.
+      const otherLanguage = isOtherLanguageCandidate(item.source, item.title);
+      const prior = candidates.get(item.title);
+      if (!prior || (prior.otherLanguage && !otherLanguage)) {
+        candidates.set(item.title, {
+          // #10977: score on the publisher a topic feed carries, not the feed.
+          source: item.originPublisher || item.source || variant,
+          // The tier key can name another edition of the publisher ("BBC
+          // Middle East" for a BBC Hausa story). The alert shows the name the
+          // aggregator gave, as the dashboard does.
+          sourceLabel: (item.originPublisher && item.publisherName) || item.originPublisher || item.source || variant,
+          publishedAt: Math.min(item.publishedAt ?? now, now),
+          corroborationCount: item.corroborationCount ?? 1,
+          // #8398: relay-emitted rss_alert events must not carry a link
+          // outside the item's registered publisher set. An unverified
+          // link is blanked; the title still classifies and alerts.
+          link: candidateLinkFor(item, resolveFamily),
+          // When digest story tracking first saw the headline, in any
+          // edition or language. Only for the latency log.
+          ...(item.storyMeta?.firstSeen > 0 ? { firstSeen: Number(item.storyMeta.firstSeen) } : {}),
+          ...((prior ? prior.fromPool : index >= served.length) ? { fromPool: true } : {}),
+          ...(otherLanguage ? { otherLanguage: true } : {}),
+        });
       }
     }
   }
@@ -99,4 +160,13 @@ function buildClassifyCandidateMap(digest, xCandidates, variant, now, recencyMs,
   return candidates;
 }
 
-module.exports = { buildClassifyCandidateMap, isStaleDigestReplay, candidateLinkFor };
+module.exports = {
+  buildClassifyCandidateMap,
+  isStaleDigestReplay,
+  candidateLinkFor,
+  isOtherLanguageCandidate,
+  POOL_CLASSIFIED_KEY_PREFIX,
+  POOL_CLASSIFIED_TTL_SECONDS,
+  poolClassifiedDayKey,
+  poolClassifiedField,
+};

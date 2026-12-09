@@ -20,9 +20,12 @@ const COUNTRY_GEOJSON_URL = '/data/countries.geojson';
  * static-asset load but well below "stuck for the session". */
 const COUNTRY_GEOJSON_TIMEOUT_MS = 15_000;
 
-/** Optional higher-resolution boundary overrides sourced from Natural Earth (served from R2 CDN). */
+/**
+ * Optional higher-resolution boundary overrides sourced from Natural Earth (served from R2 CDN).
+ * `||`, not `??`: an unset Docker build arg arrives as '', which must keep the default.
+ */
 const COUNTRY_OVERRIDES_URL = (typeof import.meta.env !== 'undefined' ? import.meta.env.VITE_COUNTRY_OVERRIDES_URL : undefined)
-  ?? 'https://maps.worldmonitor.app/country-boundary-overrides.geojson';
+  || 'https://maps.worldmonitor.app/country-boundary-overrides.geojson';
 const COUNTRY_OVERRIDE_TIMEOUT_MS = 3_000;
 
 /**
@@ -442,10 +445,16 @@ export function getCountryBbox(code: string): [number, number, number, number] |
   return entry?.bbox ?? null;
 }
 
-/** Polygon rings for focus math. The stored bbox stays a naive AABB for hit-tests. */
-export function getCountryPolygons(code: string): [number, number][][][] | null {
+/** Camera bounds, with optional renderer-specific longitude wrapping. */
+export function getCountryMapBbox(
+  code: string,
+  project?: (polygons: IndexedCountryGeometry['polygons']) => IndexedCountryGeometry['bbox'] | null,
+): IndexedCountryGeometry['bbox'] | null {
   const entry = countryIndex.get(code.toUpperCase());
-  return entry?.polygons ?? null;
+  if (!entry) return null;
+  // Frame metropolitan France and Corsica without spanning the Atlantic.
+  if (entry.code === 'FR') return [-5.2, 41.3, 9.7, 51.2];
+  return project?.(entry.polygons) ?? entry.bbox;
 }
 
 export function getCountryCentroid(

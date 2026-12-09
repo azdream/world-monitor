@@ -29,7 +29,7 @@
 #   AI_DIGEST_ENABLED=0           (kill switch for AI summary LLM call)
 # =============================================================================
 
-FROM node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5
+FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54
 
 WORKDIR /app
 ENV npm_config_install_links=true
@@ -85,9 +85,10 @@ COPY shared/story-phase.js shared/story-phase.d.ts ./shared/
 # brief-filter.js imports diplomacy-keywords.json (canonical lead-coherence
 # keyword set). seed-digest-notifications.mjs ALSO imports it directly.
 # Without this COPY, the cron crashes at startup with ERR_MODULE_NOT_FOUND
-# on /app/shared/diplomacy-keywords.json. Guarded by
+# on /app/scripts/shared/diplomacy-keywords.json. Guarded by
 # tests/dockerfile-digest-notifications-imports.test.mjs.
-COPY shared/diplomacy-keywords.json ./shared/
+COPY scripts/shared/package.json ./scripts/shared/
+COPY scripts/shared/diplomacy-keywords.json ./scripts/shared/
 # Watchlist story alerts (#4922 e): seed-digest-notifications.mjs extracts
 # tickers from scanned stories (shared/ticker-extract.js + stocks.json via
 # scripts/lib/watchlist-story-events.mjs) and enqueues watchlist_story_alert
@@ -105,9 +106,10 @@ COPY scripts/shared/notify-fields.cjs ./scripts/shared/
 # (the cooldown source-evolution bypass) as scripts/shared/publisher-families.js
 # — the same module reached through two roots, so BOTH copies must ship.
 # Guarded by tests/dockerfile-digest-notifications-imports.test.mjs.
-COPY shared/publisher-families.js shared/publisher-families.d.ts ./shared/
-COPY scripts/shared/publisher-families.js ./scripts/shared/
+COPY shared/publisher-families.js shared/publisher-families.d.ts shared/publisher-name.js shared/publisher-name.d.ts ./shared/
+COPY scripts/shared/publisher-families.js scripts/shared/publisher-name.js ./scripts/shared/
 COPY shared/brief-llm-core.js shared/brief-llm-core.d.ts ./shared/
+COPY scripts/shared/brief-llm-core.js ./scripts/shared/
 # Brief localization (scripts/lib/brief-l10n.mjs) names the target language.
 COPY shared/ui-languages.js shared/ui-languages.d.ts ./shared/
 # Fixed brief chrome strings (magazine, email, chat, Teams, subjects).
@@ -136,5 +138,7 @@ COPY server/_shared/feelgood-classifier.js server/_shared/feelgood-classifier.d.
 # Upstash REST helper (brief compose uses redisPipeline + readRawJson).
 COPY api/_upstash-json.js ./api/
 COPY api/_seed-envelope.js ./api/
+
+USER node
 
 CMD ["node", "scripts/seed-digest-notifications.mjs"]

@@ -53,6 +53,7 @@ import type { McpUsage } from '../usage';
 import { evaluateFreshness } from '../freshness';
 import type { McpBudget } from '../quota';
 import { readAccountAllowance } from '../_account-allowance';
+import { markMcpEligibleUserInRedis } from '../auth';
 import { rpcError, rpcOk, withMcpNoStore } from '../rpc';
 import { readJsonFromUpstash } from '../../_upstash-json.js';
 import { isAppOwnedRedisKey } from '../../_redis-key-ownership.js';
@@ -129,6 +130,7 @@ export async function buildAccountAllowanceResourceResponse(
   budget?: McpBudget,
   freeAccountAllowance = false,
   nowMs = Date.now(),
+  opts?: { paymentFailed?: boolean; informOnly?: boolean },
 ): Promise<Response> {
   const id = body.id ?? null;
   const params = body.params as { uri?: unknown } | null;
@@ -139,8 +141,12 @@ export async function buildAccountAllowanceResourceResponse(
     return rpcError(id, -32002, 'Account allowance status requires a user-bound credential.', corsHeaders);
   }
 
-  const allowance = await readAccountAllowance(context, deps, budget, freeAccountAllowance, nowMs);
+  const allowance = await readAccountAllowance(context, deps, budget, freeAccountAllowance, nowMs, opts);
   if (!allowance) return rpcError(id, -32603, 'Allowance status is temporarily unavailable.', corsHeaders);
+  if (allowance.upgradeOffer) {
+    const marker = deps.markMcpEligibleUser ?? markMcpEligibleUserInRedis;
+    await marker(context.userId).catch(() => undefined);
+  }
   return rpcOk(id, {
     contents: [{ uri: MCP_ALLOWANCE_RESOURCE_URI, mimeType: 'application/json', text: JSON.stringify(allowance) }],
   }, corsHeaders);
@@ -227,6 +233,26 @@ export const TEMPLATE_RESOURCE_REGISTRY: TemplateResourceDef[] = [
         };
       }
       return { ok: true, args: { symbols: [symbol], asset_class: ['equity', 'commodity', 'crypto', 'gulf', 'etf', 'sectors'] } };
+    },
+  },
+  {
+    uriTemplate: 'worldmonitor://investigations/{id}',
+    name: 'Living Investigation Dossier',
+    description: 'Full public living investigation dossier with two-sided thesis vs. null-hypothesis evidence citations, tripwire deadline/status, linked zero-day sensor summary, Brier calibration baseline, and human/agent vote tallies. URI param {id} is the public investigation identifier (3-128 lowercase alphanumeric, dash, or underscore characters).',
+    mimeType: 'application/json',
+    tool: 'get_investigation',
+    freshnessWrap: { seedMetaKey: 'seed-meta:investigations:index', maxStaleMin: 60 },
+    paramExtractor: (uri: string) => {
+      if (!uri.startsWith('worldmonitor://investigations/')) return null;
+      const m = /^worldmonitor:\/\/investigations\/([a-z0-9][a-z0-9_-]{2,127})$/i.exec(uri);
+      const investigationId = m?.[1];
+      if (!investigationId) {
+        return {
+          ok: false,
+          reason: 'Expected worldmonitor://investigations/{id} where {id} matches ^[a-z0-9][a-z0-9_-]{2,127}$.',
+        };
+      }
+      return { ok: true, args: { investigation_id: investigationId.toLowerCase() } };
     },
   },
 ];
@@ -370,6 +396,8 @@ export async function buildResourceResponse(
   planKey?: string,
   // Forwarded so the request's wm_api_usage row records the tool outcome (#9431).
   usage?: McpUsage,
+  // Forwarded so a paused subscriber's denial names the billing portal (#11213).
+  paymentFailed?: boolean,
 ): Promise<Response> {
   const outerId = body.id ?? null;
   const params = body.params as { uri?: unknown } | null;
@@ -427,6 +455,9 @@ export async function buildResourceResponse(
     undefined,
     planKey,
     usage,
+    undefined,
+    undefined,
+    paymentFailed,
   );
 
   // Parse the dispatched body. dispatched.json() is safe — the dispatcher

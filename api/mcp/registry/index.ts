@@ -39,6 +39,7 @@ const TOOL_INVOCATION_LABELS: Record<string, { invoking: string; invoked: string
   open_country_brief: { invoking: 'Opening the country brief…', invoked: 'Opened the country brief' },
 };
 import { FEEDBACK_TOOLS } from './feedback-tools';
+import { INVESTIGATIONS_TOOLS } from './_investigations-tools';
 import { TRAVEL_RISK_TOOLS } from './travel-risk-tool';
 
 // Merged tool registry — cache tools first (no `_execute`), then RPC tools
@@ -47,7 +48,7 @@ import { TRAVEL_RISK_TOOLS } from './travel-risk-tool';
 // returns the available-list sorted before responding. NLP_TOOLS is appended
 // last so extracting it from rpc-tools.ts left every other tool's position
 // unchanged. SOURCE_TOOLS is appended after it for the same reason.
-export const TOOL_REGISTRY: ToolDef[] = [...CACHE_TOOLS, ...RPC_TOOLS, ...NLP_TOOLS, ...SOURCE_TOOLS, ...NEWS_DASHBOARD_TOOLS, ...MACRO_TOOLS, ...STOCK_TOOLS, ...COST_SHOCK_TOOLS, ...PUBLIC_DOMAIN_TOOLS, ...COUNTRY_VIEW_TOOLS, ...TARIFF_TOOLS, ...WEBCAM_TOOLS, ...FEEDBACK_TOOLS, ...TRAVEL_RISK_TOOLS, ...orbitalSiteImageryTools()];
+export const TOOL_REGISTRY: ToolDef[] = [...CACHE_TOOLS, ...RPC_TOOLS, ...NLP_TOOLS, ...SOURCE_TOOLS, ...NEWS_DASHBOARD_TOOLS, ...MACRO_TOOLS, ...STOCK_TOOLS, ...COST_SHOCK_TOOLS, ...PUBLIC_DOMAIN_TOOLS, ...COUNTRY_VIEW_TOOLS, ...TARIFF_TOOLS, ...WEBCAM_TOOLS, ...FEEDBACK_TOOLS, ...TRAVEL_RISK_TOOLS, ...orbitalSiteImageryTools(), ...INVESTIGATIONS_TOOLS];
 export const RETIRED_TOOLS: ToolDef[] = [...RETIRED_RPC_TOOLS, ...RETIRED_CACHE_TOOLS];
 
 export const FREE_TIER_TOOL_NAMES: ReadonlySet<string> = new Set(
@@ -178,12 +179,14 @@ export function buildPublicTool(
   if (isCacheTool) {
     clonedProperties.summary = structuredClone(SUMMARY_SCHEMA);
   }
-  // Universal, with no roster: a licence-bearing tool declares `_attribution`
-  // instead, and the dispatcher re-attaches its sources to every projection
-  // (shared/attribution-rider.ts). Nothing here is allowed to gate it, because
-  // a tool advertising no `jmespath` is exactly the state that made the old
-  // roster's gaps invisible.
-  clonedProperties.jmespath = structuredClone(JMESPATH_SCHEMA);
+  // Universal, except tools that opt out via `_noJmespath` (currently only
+  // `start_upgrade`, where projecting away checkoutUrl would waste a checkout
+  // admission). A licence-bearing tool declares `_attribution` instead, and the
+  // dispatcher re-attaches its sources to every projection
+  // (shared/attribution-rider.ts).
+  if (!tool._noJmespath) {
+    clonedProperties.jmespath = structuredClone(JMESPATH_SCHEMA);
+  }
   // Spoken mode (#9722) is advertised only where a narrator exists; the
   // validator rejects it elsewhere rather than silently returning the full
   // payload to a voice agent that asked for sentences.
@@ -249,6 +252,9 @@ export function buildPublicTool(
     if (tool._openaiEntrypoints) {
       publicTool._meta['openai/ui'] = { entrypoints: structuredClone(tool._openaiEntrypoints) };
     }
+    if (tool._antigravityEntrypoints) {
+      publicTool._meta['com.google.antigravity/ui'] = { entrypoints: structuredClone(tool._antigravityEntrypoints) };
+    }
   }
 
   return publicTool;
@@ -277,12 +283,15 @@ function rewriteSchemaDescriptions(node: unknown): void {
   const properties = record.properties as Record<string, { description?: unknown }> | undefined;
   if (properties && typeof properties === 'object') {
     delete properties.upgradeUrl;
+    delete properties.upgradeOffer;
     for (const [field, description] of Object.entries(INFORM_ONLY_SCHEMA_DESCRIPTIONS)) {
       const property = properties[field];
       if (property && typeof property === 'object' && typeof property.description === 'string') property.description = description;
     }
   }
-  if (Array.isArray(record.required)) record.required = record.required.filter((field) => field !== 'upgradeUrl');
+  if (Array.isArray(record.required)) {
+    record.required = record.required.filter((field) => field !== 'upgradeUrl' && field !== 'upgradeOffer');
+  }
   if (typeof record.description === 'string') {
     const description = stripBillingCopy(record.description);
     if (description) record.description = description;

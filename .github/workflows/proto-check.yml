@@ -103,12 +103,13 @@ env:
     shared/desktop-key-access.js
     shared/embed-access.ts
     shared/embed-panels.ts
-    shared/event-triggers.json
-    shared/iso2-to-iso3.json
+    scripts/shared/event-triggers.json
+    scripts/shared/iso2-to-iso3.json
     shared/openapi-filter-param-contracts.json
     shared/source-provenance-declarations.ts
     shared/source-provenance.ts
     shared/telegram-channel-trust.ts
+    shared/telegram-source-tiers.json
     shared/x-account-source-tiers.json
     shared/x-account-trust.ts
     src/shared/premium-paths.ts
@@ -163,8 +164,28 @@ jobs:
           REPOSITORY: ${{ github.repository }}
           REPOSITORY_OWNER: ${{ github.repository_owner }}
         run: |
-          PR_JSON=$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER")
-          FILES_JSON=$(gh api "repos/$REPOSITORY/pulls/$PR_NUMBER/files" --paginate --slurp)
+          gh_api_retry() {
+            local attempt=1 out status delay="${GH_API_RETRY_DELAY_SECONDS:-2}"
+            while true; do
+              if out=$(gh api "$@"); then
+                printf '%s' "$out"
+                return 0
+              else
+                status=$?
+              fi
+              if [ "$attempt" -ge 3 ]; then
+                return "$status"
+              fi
+              echo "gh api failed on attempt $attempt (exit $status); retrying..." >&2
+              if [ "$delay" -gt 0 ]; then
+                sleep $(( attempt * delay ))
+              fi
+              attempt=$(( attempt + 1 ))
+            done
+          }
+
+          PR_JSON=$(gh_api_retry "repos/$REPOSITORY/pulls/$PR_NUMBER")
+          FILES_JSON=$(gh_api_retry "repos/$REPOSITORY/pulls/$PR_NUMBER/files" --paginate --slurp)
 
           EXPECTED_FILE_COUNT=$(jq -er '.changed_files | numbers' <<< "$PR_JSON")
           RETURNED_FILE_COUNT=$(jq -er '[.[][]?] | length' <<< "$FILES_JSON")
@@ -255,7 +276,7 @@ jobs:
       - name: Restore the trusted main Makefile
         run: git show origin/main:Makefile > Makefile
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # setup-go v6 uses GOTOOLCHAIN=local; match the pinned sebuf toolchain requirement.
           go-version: '1.26'
@@ -317,7 +338,7 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: '24'
           cache: 'npm'
@@ -325,7 +346,7 @@ jobs:
       - name: Install Node dependencies
         run: npm ci --ignore-scripts
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # setup-go v6 uses GOTOOLCHAIN=local; match the pinned sebuf toolchain requirement.
           go-version: '1.26'
@@ -550,7 +571,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v6
         with:
           node-version: '24'
           cache: 'npm'
@@ -558,7 +579,7 @@ jobs:
       - name: Install Node dependencies
         run: npm ci --ignore-scripts
 
-      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           # setup-go v6 uses GOTOOLCHAIN=local; match the pinned sebuf toolchain requirement.
           go-version: '1.26'

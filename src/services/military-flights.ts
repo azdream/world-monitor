@@ -1,6 +1,7 @@
 import { createTimeoutSignal } from '@/services/timeout-signal';
 import type { MilitaryFlight, MilitaryFlightCluster, MilitaryAircraftType, MilitaryOperator } from '@/types';
 import { createCircuitBreaker, toUniqueSortedLowercase } from '@/utils';
+import { pickClusterAnchor } from './military-cluster-anchor';
 import {
   identifyByCallsign,
   identifyByAircraftType,
@@ -270,7 +271,7 @@ interface OpenSkyResponse {
 function determineAircraftInfo(
   callsign: string, icao24: string, originCountry?: string,
 ): { type: MilitaryAircraftType; operator: MilitaryOperator; country: string; confidence: 'high' | 'medium' | 'low' } {
-  const csMatch = identifyByCallsign(callsign, originCountry);
+  const csMatch = identifyByCallsign(callsign, originCountry, icao24);
   if (csMatch) {
     const countryMap: Record<MilitaryOperator, string> = {
       usaf: 'USA', usn: 'USA', usmc: 'USA', usa: 'USA',
@@ -294,7 +295,7 @@ function determineAircraftInfo(
 
 function isMilitaryFlight(state: OpenSkyStateArray): boolean {
   const callsign = (state[1] || '').trim();
-  if (callsign && identifyByCallsign(callsign, state[2])) return true;
+  if (callsign && identifyByCallsign(callsign, state[2], state[0])) return true;
   if (isKnownMilitaryHex(state[0])) return true;
   return false;
 }
@@ -466,9 +467,11 @@ async function enrichFlightsWithWingbits(flights: MilitaryFlight[]): Promise<Mil
 }
 
 /**
- * Cluster nearby flights for map display
+ * Cluster nearby flights for map display.
+ * Anchors each cluster to the member aircraft closest to the group's centroid
+ * so the cluster disc always sits on a real flight rather than empty sky/sea.
  */
-function clusterFlights(flights: MilitaryFlight[]): MilitaryFlightCluster[] {
+export function clusterFlights(flights: MilitaryFlight[]): MilitaryFlightCluster[] {
   const clusters: MilitaryFlightCluster[] = [];
   const processed = new Set<string>();
 
@@ -484,9 +487,7 @@ function clusterFlights(flights: MilitaryFlight[]): MilitaryFlightCluster[] {
       // Mark as processed
       nearbyFlights.forEach((f) => processed.add(f.id));
 
-      // Calculate cluster center
-      const avgLat = nearbyFlights.reduce((sum, f) => sum + f.lat, 0) / nearbyFlights.length;
-      const avgLon = nearbyFlights.reduce((sum, f) => sum + f.lon, 0) / nearbyFlights.length;
+      const anchor = pickClusterAnchor(nearbyFlights);
 
       // Determine dominant operator
       const operatorCounts = new Map<MilitaryOperator, number>();
@@ -515,8 +516,8 @@ function clusterFlights(flights: MilitaryFlight[]): MilitaryFlightCluster[] {
       clusters.push({
         id: `cluster-${hotspot.name.toLowerCase().replace(/\s+/g, '-')}`,
         name: hotspot.name,
-        lat: avgLat,
-        lon: avgLon,
+        lat: anchor.lat,
+        lon: anchor.lon,
         flightCount: nearbyFlights.length,
         flights: nearbyFlights,
         dominantOperator,

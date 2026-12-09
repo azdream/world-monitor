@@ -9,6 +9,7 @@ import { buildBriefOnlyRules, orderBriefOnlyRulesByStaleness } from '../scripts/
 import { selectDigestChannelContent } from '../scripts/lib/digest-channel-content.mjs';
 import { briefIntlLocale, briefPlural, briefT, formatBriefDate } from '../shared/brief-strings.js';
 import { truncateForDisplay } from '../shared/brief-text.js';
+import { fetchDigestRules } from '../scripts/lib/digest-rules-fetch.mjs';
 
 // A transient Upstash timeout in one user's send path used to reach
 // main().catch and end the whole cron tick, so every user after it in the
@@ -16,7 +17,7 @@ import { truncateForDisplay } from '../shared/brief-text.js';
 // send now fails on its own.
 
 const require = createRequire(import.meta.url);
-const { appendUnsubscribeText, injectUnsubscribeFooterHtml, listUnsubscribeHeaders, unsubscribeUrlFor } = require('../scripts/lib/email-unsubscribe.cjs');
+const { appendUnsubscribeText, engagementTagsFor, injectUnsubscribeFooterHtml, listUnsubscribeHeaders, unsubscribeUrlFor } = require('../scripts/lib/email-unsubscribe.cjs');
 
 const source = readFileSync(new URL('../scripts/seed-digest-notifications.mjs', import.meta.url), 'utf8');
 const mainSource = source.slice(source.indexOf('async function main() {'), source.lastIndexOf('\nmain().catch'));
@@ -48,6 +49,7 @@ function runDigest({ failingUsers, rulesResponse, exitError, briefOnlyUserIds = 
   const formatLangs: string[] = [];
   const formatLangsByUser = new Map<string, string[]>();
   const emailHtmlByUser = new Map<string, string>();
+  const emailMessages: any[] = [];
   let sendingUser = '';
   const stories = [{
     severity: 'critical', phase: 'developing', title: 'Synthetic alert', description: 'Synthetic details.',
@@ -62,7 +64,7 @@ function runDigest({ failingUsers, rulesResponse, exitError, briefOnlyUserIds = 
       if (exitError) throw exitError;
     } },
     console: { log() {}, warn: (...args: unknown[]) => { warnings.push(args.join(' ')); }, error() {} },
-    DIGEST_EMAIL_MAX_HTML_BYTES, injectUnsubscribeFooterHtml, unsubscribeUrlFor,
+    DIGEST_EMAIL_MAX_HTML_BYTES, injectUnsubscribeFooterHtml, unsubscribeUrlFor, engagementTagsFor,
     appendUnsubscribeText, listUnsubscribeHeaders, resend: {}, RESEND_FROM: 'brief@example.com',
     CONVEX_SITE_URL: 'https://convex.test', RELAY_SECRET: 'fake', DIGEST_LOOKBACK_MS: 86400000,
     scanAndEnqueueWatchlistStoryEvents: async () => {},
@@ -72,9 +74,11 @@ function runDigest({ failingUsers, rulesResponse, exitError, briefOnlyUserIds = 
       }
       assert.ok(url.endsWith('/relay/channels'));
       const { userId } = JSON.parse(String(init.body));
-      return Response.json([{ channelType: 'email', email: `${userId}@example.com`, verified: true, emailOwnership: 'verified_account' }]);
+      return Response.json([{
+        userId, channelType: 'email', email: `${userId}@example.com`, verified: true, emailOwnership: 'verified_account',
+      }]);
     },
-    parseDigestOnlyUser: () => ({ kind: 'unset' }),
+    fetchDigestRules, parseDigestOnlyUser: () => ({ kind: 'unset' }),
     fetchBriefOnlyUserIds: async () => briefOnlyUserIds, buildBriefOnlyRules, orderBriefOnlyRulesByStaleness,
     fetchBriefComposeTimes: async () => synthesizedAt,
     BRIEF_ONLY_COMPOSE_BUDGET_MS: 60_000,
@@ -95,7 +99,8 @@ function runDigest({ failingUsers, rulesResponse, exitError, briefOnlyUserIds = 
     },
     selectCanonicalSendRule: (_brief: unknown, userRules: unknown[]) => userRules[0] ?? null,
     readCooldownConfig: () => ({ invalidRaw: null, mode: 'off' }),
-    getLastSentAt: async () => 0, isDue: () => true, isUserPro: async () => true,
+    getLastSentAt: async () => 0, isDue: () => true,
+    getDigestDeliveryAccess: async () => ({ eligible: true, isPro: true, trialDay: null }),
     digestWindowStartMs: () => 0,
     buildDigest: async (rule: { userId: string }) => {
       if (failingUsers.has(rule.userId)) throw timeoutError();
@@ -119,6 +124,7 @@ function runDigest({ failingUsers, rulesResponse, exitError, briefOnlyUserIds = 
     emitCooldownShadowLog: () => {}, upstashRest: async () => 'OK',
     sendResendEmail: async (_client: unknown, message: { to: string; html: string }, options: { idempotencyKey?: string }) => {
       delivered.push(message.to);
+      emailMessages.push(message);
       emailHtmlByUser.set(message.to.split('@')[0]!, message.html);
       idempotencyKeys.push(options.idempotencyKey ?? '');
       lifecycle.push('deliver');
@@ -126,7 +132,7 @@ function runDigest({ failingUsers, rulesResponse, exitError, briefOnlyUserIds = 
     },
     writeDigestLastRunMeta: async (meta: unknown) => { metadata.push(meta); lifecycle.push('metadata'); },
   });
-  return { run, delivered, metadata, exits, warnings, lifecycle, composedRules, idempotencyKeys, formatLangs, formatLangsByUser, emailHtmlByUser };
+  return { run, delivered, metadata, exits, warnings, lifecycle, composedRules, idempotencyKeys, formatLangs, formatLangsByUser, emailHtmlByUser, emailMessages };
 }
 
 // A paid user with no digest rule got no brief, and the dashboard said
@@ -203,10 +209,13 @@ test('a timeout in one user\'s send does not stop the digests of later users', a
   const { run, delivered, metadata, exits, warnings } = runDigest({ failingUsers: new Set(['first']) });
   await run();
   assert.deepEqual(delivered, ['second@example.com', 'third@example.com']);
-  assert.equal(metadata.length, 1);
-  assert.equal(metadata[0].status, 'error');
-  assert.equal(metadata[0].sentCount, 2);
-  assert.equal(metadata[0].errorReason, 'send_failed:1:sent:2');
+  // The send-phase heartbeat and the end-of-run one carry the same outcome.
+  assert.equal(metadata.length, 2);
+  for (const meta of metadata) {
+    assert.equal(meta.status, 'error');
+    assert.equal(meta.sentCount, 2);
+    assert.equal(meta.errorReason, 'send_failed:1:sent:2');
+  }
   assert.deepEqual(exits, [], 'a partial failure keeps the run green; the failed user is retried while still due');
   assert.ok(warnings.some((line) => line.includes('send failed user=first') && line.includes('TimeoutError')));
 });
@@ -215,9 +224,11 @@ test('a tick where every send fails still exits non-zero', async () => {
   const { run, delivered, metadata, exits } = runDigest({ failingUsers: new Set(['first', 'second', 'third']) });
   await run();
   assert.deepEqual(delivered, []);
-  assert.equal(metadata.length, 1);
-  assert.equal(metadata[0].status, 'error');
-  assert.equal(metadata[0].errorReason, 'send_failed:3:sent:0');
+  assert.equal(metadata.length, 2);
+  for (const meta of metadata) {
+    assert.equal(meta.status, 'error');
+    assert.equal(meta.errorReason, 'send_failed:3:sent:0');
+  }
   assert.deepEqual(exits, [1]);
 });
 
@@ -225,10 +236,24 @@ test('a clean tick records a healthy run', async () => {
   const { run, delivered, metadata, exits } = runDigest({ failingUsers: new Set() });
   await run();
   assert.equal(delivered.length, 3);
-  assert.equal(metadata.length, 1);
-  assert.equal(metadata[0].status, undefined);
-  assert.equal(metadata[0].sentCount, 3);
+  assert.equal(metadata.length, 2);
+  for (const meta of metadata) {
+    assert.equal(meta.status, undefined);
+    assert.equal(meta.sentCount, 3);
+  }
   assert.deepEqual(exits, []);
+});
+
+// A deploy stopped the container during the default-brief pass of a run that
+// had already sent its digests. The heartbeat was written only at the end of
+// the run, so none landed, and the next lost one crossed health's 90-minute
+// budget (#11970, WORLDMONITOR-1FD).
+test('the heartbeat lands after the sends, before the default-brief pass', async () => {
+  const { run, metadata, lifecycle } = runDigest({ failingUsers: new Set(), briefOnlyUserIds: ['brief_only'] });
+  await run();
+  assert.deepEqual(Array.from(lifecycle), ['compose', 'deliver', 'deliver', 'deliver', 'metadata', 'compose:bounded', 'metadata']);
+  assert.equal(metadata[0].sentCount, 3);
+  assert.equal(metadata[0].status, undefined);
 });
 
 // Digest bodies carry only the date, so the morning and evening sends of a
@@ -283,6 +308,18 @@ test('a localized brief sends in its language, and the next user still gets Engl
   }
 });
 
+test('every brief is tagged with its user and carries no recording notice', async () => {
+  const harness = runDigest({ failingUsers: new Set(), localizedLangByUser: new Map([['first', 'fr']]) });
+  await harness.run();
+  assert.equal(harness.emailMessages.length, 3);
+  for (const message of harness.emailMessages) {
+    const user = message.to.split('@')[0];
+    assert.deepEqual(Array.from(message.tags, (t: any) => [t.name, t.value]), [['wm_uid', user], ['wm_kind', 'brief']]);
+    assert.ok(!message.html.includes('We record'));
+    assert.ok(!message.text.includes('We record'));
+  }
+});
+
 test('sendWebhook is called with canonicalFormatterStories and the canonical lead', () => {
   assert.match(mainSource, /sendWebhook\(rule\.userId, ch\.webhookEnvelope, canonicalFormatterStories, briefLead,/);
 });
@@ -300,9 +337,9 @@ test('the delivered-log loop iterates cooldownIterableStories', () => {
   assert.ok(sendIdx > 0 && loopIdx > sendIdx);
 });
 
-test('the l10n call site sits after deriveThreadsFromOrderedStories and before the envelope SETEX', () => {
+test('the l10n call site sits after deriveThreadsFromOrderedStories and before the brief is stored', () => {
   const threadsIdx = source.indexOf('deriveThreadsFromOrderedStories(finalEnvelope.data.stories)');
   const l10nIdx = source.indexOf('await localizeBrief(');
-  const setexIdx = source.indexOf("['SETEX', key, String(BRIEF_TTL_SECONDS), JSON.stringify(finalEnvelope)]");
-  assert.ok(threadsIdx > 0 && l10nIdx > threadsIdx && setexIdx > l10nIdx);
+  const storeIdx = source.indexOf('await storeBrief(');
+  assert.ok(threadsIdx > 0 && l10nIdx > threadsIdx && storeIdx > l10nIdx);
 });

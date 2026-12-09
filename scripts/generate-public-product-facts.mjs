@@ -26,10 +26,14 @@ import { getCompleteLayerCatalogKeys } from '../src/config/map-layer-definitions
 import { INTEL_HOTSPOTS } from '../shared/geo-data.ts';
 import { PIPELINES } from '../shared/pipelines-data.ts';
 import { ORBITAL_WATCH_PLAN_LINES, orbitalWatchAccess } from '../shared/orbital-watch-pricing.ts';
-import { TOOL_REGISTRY, toolAccess } from '../api/mcp/registry/index.ts';
-import { MCP_DOMAIN_SUMMARY, MCP_TAGS, MCP_TOOL_CATEGORIES, TOOL_CATEGORY_BY_NAME } from '../api/mcp/domains.ts';
+import { TOOL_REGISTRY } from '../api/mcp/registry/index.ts';
+import { MCP_DOMAIN_SUMMARY, MCP_TAGS, MCP_TOOL_CATEGORIES } from '../api/mcp/domains.ts';
+import { serverCardTools } from '../api/mcp/server-card-tools.ts';
 import { UI_RESOURCE_LIST_RESPONSE } from '../api/mcp/ui/registry.ts';
-import { FREE_ACCOUNT_CALLS_PER_DAY } from '../api/mcp/upgrade-constants.ts';
+import {
+  FREE_ACCOUNT_CALLS_PER_DAY,
+  FREE_ACCOUNT_REQUESTS_PER_DAY,
+} from '../api/mcp/upgrade-constants.ts';
 import { publishedRankedCountries } from './build-crawlable-corpus.mjs';
 import { commandPaletteCommandCount } from './lib/command-palette-count.mjs';
 import { defaultOnLayerStats } from './lib/default-map-layer-count.mjs';
@@ -244,7 +248,39 @@ const catalogBundle = {
 };
 
 emit('shared/product-facts.generated.json', json(facts));
-emit('scripts/shared/product-facts.generated.json', json(facts));
+// Plans sold only inside the MCP upgrade flow. Kept out of every public bundle
+// above; api/mcp/checkout.ts is the one reader.
+const mcpOfferPlans = json({
+  _generated: facts._generated,
+  plans: Object.entries(PRODUCT_CATALOG)
+    .filter(([, entry]) => entry.offerChannel === 'mcp' && !entry.publicVisible && entry.dodoProductId)
+    .map(([planKey, entry]) => ({
+      planKey,
+      dodoProductId: entry.dodoProductId,
+      displayName: entry.displayName,
+      tierGroup: entry.tierGroup,
+      billingPeriod: entry.billingPeriod,
+      priceCents: entry.priceCents,
+      selfServe: entry.selfServe,
+      currentForCheckout: entry.currentForCheckout,
+    })),
+});
+emit('shared/mcp-offer-plans.generated.json', mcpOfferPlans);
+// One-time passes (a fixed number of days of a plan, paid once so WeChat Pay
+// can be offered). /pro reads this to show the WeChat Pay button; no pricing
+// card or public catalog lists them.
+emit('pro-test/src/generated/pass-products.json', json({
+  _generated: facts._generated,
+  passes: Object.entries(PRODUCT_CATALOG)
+    .filter(([, entry]) => entry.pass && !entry.publicVisible && entry.dodoProductId)
+    .map(([planKey, entry]) => ({
+      planKey,
+      dodoProductId: entry.dodoProductId,
+      tierGroup: entry.tierGroup,
+      days: entry.pass.days,
+      grantsPlanKey: entry.pass.grantsPlanKey,
+    })),
+}));
 // Slim homepage proof numerals. Hero.tsx imports this file — not the full
 // facts bundle — so the welcome JS payload grows by bytes, not kilobytes.
 emit('pro-test/src/generated/hero-stats.json', json(facts.heroProofStats));
@@ -261,7 +297,6 @@ emit('pro-test/src/generated/copy-stats.json', json({
   resilienceRankedPct: Math.round((resilience.ranked / resilience.universe) * 100),
 }));
 emit('shared/product-catalog.generated.json', json(catalogBundle));
-emit('scripts/shared/product-catalog.generated.json', json(catalogBundle));
 
 const edgeModule = `// AUTO-GENERATED from convex/config/productCatalog.ts.
 // Do not edit manually. Run: npm run product:facts
@@ -279,6 +314,13 @@ export const FALLBACK_PRICES = ${JSON.stringify(fallbackPrices, null, 2)};
 `;
 emit('api/_product-catalog.generated.js', edgeModule);
 
+// Annual catalog entries carry no marketing copy of their own; their Offer
+// describes the same plan as the monthly entry of the same tier group.
+function offerDescription(plan) {
+  if (plan.description) return plan.description;
+  return plans.find((other) => other.tierGroup === plan.tierGroup && other.description)?.description ?? '';
+}
+
 function offerFor(plan) {
   const offer = {
     '@type': 'Offer',
@@ -287,7 +329,7 @@ function offerFor(plan) {
     priceCurrency: plan.priceCurrency,
     availability: plan.availability,
     url: plan.url,
-    description: plan.description,
+    description: offerDescription(plan),
   };
   if (plan.billingDuration) {
     offer.priceSpecification = {
@@ -360,7 +402,7 @@ const RESTATED_FACT_PHRASES = new Map([
 const RESTATED_FACT_VALUES = {
   ...facts.depthProofStats,
   sourceHosts: sourceAttribution.activeHosts,
-  crisisTrackers: readJson('shared/crawlable-crises.json').length,
+  crisisTrackers: readJson('scripts/shared/crawlable-crises.json').length,
 };
 
 function restateFacts(path, source) {
@@ -472,19 +514,9 @@ transform('public/.well-known/mcp/server-card.json', (source) => {
   // authenticate still sees which tools render an app.
   card.toolCategories = MCP_TOOL_CATEGORIES.map((category) => category.id);
   card.tags = [...MCP_TAGS];
-  card.tools = TOOL_REGISTRY.map((tool) => {
-    const category = TOOL_CATEGORY_BY_NAME[tool.name];
-    if (!category) throw new Error(`${tool.name} has no category in api/mcp/domains.ts`);
-    return {
-      name: tool.name,
-      description: tool.description,
-      _meta: {
-        ...(tool._uiResourceUri ? { ui: { resourceUri: tool._uiResourceUri } } : {}),
-        'worldmonitor/access': toolAccess(tool),
-        'worldmonitor/category': category,
-      },
-    };
-  });
+  card.tools = serverCardTools();
+  const uncategorised = card.tools.filter((tool) => !tool._meta['worldmonitor/category']).map((tool) => tool.name);
+  if (uncategorised.length) throw new Error(`${uncategorised.join(', ')} has no category in api/mcp/domains.ts`);
   return renderJsonDomainSurface(json(card), SERVER_CARD_DOMAIN_SURFACE, MCP_DOMAIN_SUMMARY);
 });
 
@@ -616,7 +648,7 @@ for (const path of FREE_TIER_FILES) {
 }
 
 /** The free-account MCP allowance, worded once for every pricing surface (#9144). */
-const FREE_ACCOUNT_MCP_LINE = `${FREE_ACCOUNT_CALLS_PER_DAY} cached-data MCP calls/day with a free account`;
+const FREE_ACCOUNT_MCP_LINE = `${FREE_ACCOUNT_CALLS_PER_DAY} cached-data MCP calls/day across up to ${FREE_ACCOUNT_REQUESTS_PER_DAY} request windows/UTC day with a free account`;
 
 function pricingSummary() {
   const byKey = Object.fromEntries(plans.map((plan) => [plan.planKey, plan]));

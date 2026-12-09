@@ -171,6 +171,7 @@ export const PANEL_SCOPE_BEHAVIOUR: Readonly<Record<string, PanelScopeBehaviour>
   'threat-timeline': 'unsupported', // Threat Timeline
   'strategic-posture': 'unsupported', // AI Strategic Posture
   forecast: 'unsupported', // AI Forecasts
+  'investigation-war-room': 'global', // Investigation War Room
   cii: 'filters', // Country Instability
   'strategic-risk': 'unsupported', // Strategic Risk Overview
   'gdelt-intel': 'unsupported', // Live Intelligence
@@ -198,10 +199,11 @@ export const PANEL_SCOPE_BEHAVIOUR: Readonly<Record<string, PanelScopeBehaviour>
   'oref-sirens': 'unsupported', // Israel Sirens
   'telegram-intel': 'unsupported', // Telegram Intel
   'x-intel': 'unsupported', // X News Accounts
-  'national-debt': 'unsupported', // Global Debt Clock
+  'national-debt': 'unsupported', // National Debt Clock
   'cross-source-signals': 'unsupported', // Cross-Source Signals
   'regional-intelligence': 'unsupported', // Regional Intelligence
   deduction: 'unsupported', // Deduct Situation
+  'media-perspective': 'unsupported', // Media Perspective
   'geo-hubs': 'unsupported', // Geopolitical Hubs
 });
 
@@ -227,6 +229,7 @@ export const PANEL_SCOPE_REASONS: Readonly<Record<string, string>> = Object.free
   'live-webcams': 'Feeds belong to five regions, some to none ("Space"); the region pill travels with the tab instead.',
   'windy-webcams': 'At most 4 pinned cameras the user chose: filtering them hides the user\'s own pins.',
   'cross-source-signals': 'Signals name a theatre, not a country.',
+  'media-perspective': 'Stories are news clusters with no subject country, and the Countries tab has its own country picker.',
   'strategic-risk': 'A composite overview already cut to the top 5 countries and zones.',
   cascade: 'Driven by the infrastructure node the user picks, not by country.',
   'gdelt-intel': 'Fetched per topic; a country filter would need a new query.',

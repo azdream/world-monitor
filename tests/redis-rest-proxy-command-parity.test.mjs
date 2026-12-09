@@ -45,9 +45,12 @@ import {
 } from '../scripts/seed-military-bases.mjs';
 import { CABLE_HEALTH_REPAIR_SCRIPT } from '../shared/cable-health-repair-script.mjs';
 import { COMPARE_AND_DELETE_SCRIPT } from '../shared/compare-and-delete-script.cjs';
+import { RESERVE_FREE_ACCOUNT_ALLOWANCE_SCRIPT } from '../shared/free-account-allowance-scripts.mjs';
 import { SEED_LOCK_RENEW_SCRIPT, SEED_LOCK_FENCED_SET_SCRIPT } from '../scripts/_seed-utils.mjs';
 import { recordHistoryCost } from '../scripts/lib/intel-history-cost.mjs';
 import { createTenderReceipt, writeTenderReceipt } from '../scripts/_global-tender-receipts.mjs';
+import { createDurableTransitTracker } from '../shared/chokepoint-transit-store.js';
+import { readTransitWindow } from '../shared/chokepoint-transit-window.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, '..');
@@ -373,6 +376,37 @@ describe('redis-rest-proxy command gate', () => {
     );
   });
 
+  it('admits the EVAL commands emitted by the relay transit helpers', async () => {
+    const gate = buildGate();
+    const now = 1_790_000_000_000;
+    const hour = 60 * 60 * 1000;
+    const waterway = 'Fixture Strait';
+    const commands = [];
+    const capture = (result) => async (script, keys, args) => {
+      commands.push(['EVAL', script, String(keys.length), ...keys, ...args.map(String)]);
+      return result;
+    };
+
+    const tracker = createDurableTransitTracker({
+      gates: { [waterway]: { a: [[1, 1, 0.1]], b: [[2, 2, 0.1]] } },
+      maxTransitMs: 18 * hour,
+      cooldownMs: hour / 2,
+      evaluate: capture([1, '{}']),
+    });
+    tracker.observe('123456789', 1, 1, 'tanker', now);
+    await tracker.flush(now);
+    const gateUpdates = commands.length;
+    assert.ok(gateUpdates > 0, 'the tracker must emit a gate update');
+
+    const crossings = new Map([[waterway, [{ mmsi: '123456789', type: 'tanker', ts: now }]]]);
+    await readTransitWindow(crossings, now, capture([]));
+    assert.ok(commands.length > gateUpdates, 'the window reader must emit an EVAL');
+
+    for (const command of commands) {
+      assert.equal(accepts(gate, command), true, `the proxy must admit the transit EVAL for ${command[3]}`);
+    }
+  });
+
   it('pins every military-bases version-switch script by exact bytes', () => {
     // A self-hosted military-bases seed sends these four through the proxy;
     // unpinned, its publish, sweep, staging-TTL and meta-backfill all 403.
@@ -399,6 +433,20 @@ describe('redis-rest-proxy command gate', () => {
       assert.equal(accepts(gate, ['EVAL', script, '2', 'seed-lock:a:b', 'a:b:v1']), true, `${name} must pass the gate`);
       assert.equal(accepts(gate, ['EVAL', `${script} `, '2', 'seed-lock:a:b', 'a:b:v1']), false,
         `a modified ${name} must be rejected`);
+    }
+  });
+
+  it('pins both the dual-counter and legacy free-account allowance reserve scripts by exact bytes', () => {
+    const gate = buildGate();
+    const legacyV1Script = RESERVE_FREE_ACCOUNT_ALLOWANCE_SCRIPT
+      .replace('if calls >= calls_limit then return {0, calls, requests} end', 'if calls >= calls_limit then return {0} end')
+      .replace('if opens_window and requests >= requests_limit then return {0, calls, requests} end', 'if opens_window and requests >= requests_limit then return {0} end')
+      .replace('return {1, calls, requests}', 'return {1}');
+    assert.notEqual(legacyV1Script, RESERVE_FREE_ACCOUNT_ALLOWANCE_SCRIPT);
+    for (const script of [RESERVE_FREE_ACCOUNT_ALLOWANCE_SCRIPT, legacyV1Script]) {
+      assert.equal(gate.ALLOWED_EVAL_SCRIPTS.has(script), true);
+      assert.equal(accepts(gate, ['EVAL', script, '3', 'calls', 'reqs', 'last', '1', '2', '5', '3', '3600']), true);
+      assert.equal(accepts(gate, ['EVAL', `${script} `, '3', 'calls', 'reqs', 'last', '1', '2', '5', '3', '3600']), false);
     }
   });
 

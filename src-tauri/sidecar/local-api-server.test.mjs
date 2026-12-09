@@ -10,7 +10,7 @@ import net from 'node:net';
 import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { runInNewContext } from 'node:vm';
 
@@ -23,9 +23,18 @@ test('bundles the shared LLM health provider registry with the sidecar (#7126)',
   assert.ok(config.bundle.resources.includes('../shared/llm-health-providers.js'));
   assert.match(
     dockerfile,
-    /COPY --from=builder \/app\/shared\/llm-health-providers\.js \.\/shared\/llm-health-providers\.js/,
+    /COPY --from=builder (?:--\S+ )*\/app\/shared\/llm-health-providers\.js \.\/shared\/llm-health-providers\.js/,
   );
   assert.match(dockerfile, /^ENV LOCAL_API_RESOURCE_DIR=\/app$/m);
+});
+
+// api/oauth/_ema-issuer.js imports ../shared/ema-issuer.js, so the shipped
+// /oauth/authorize route cannot load without it.
+test('ships the shared EMA issuer module with the sidecar and the Docker image', () => {
+  const config = JSON.parse(readFileSync(new URL('../tauri.conf.json', import.meta.url), 'utf8'));
+  const dockerfile = readFileSync(new URL('../../Dockerfile', import.meta.url), 'utf8');
+  assert.ok(config.bundle.resources.includes('../shared/ema-issuer.js'));
+  assert.match(dockerfile, /COPY --from=builder (?:--\S+ )*\/app\/shared\/ema-issuer\.js \.\/shared\/ema-issuer\.js/);
 });
 
 // api/_user-api-key.js imports ../shared/desktop-key-access.js, so every route
@@ -36,7 +45,7 @@ test('ships the shared desktop key access module with the sidecar (#9906)', () =
   assert.ok(config.bundle.resources.includes('../shared/desktop-key-access.js'));
   assert.match(
     dockerfile,
-    /COPY --from=builder \/app\/shared\/desktop-key-access\.js \.\/shared\/desktop-key-access\.js/,
+    /COPY --from=builder (?:--\S+ )*\/app\/shared\/desktop-key-access\.js \.\/shared\/desktop-key-access\.js/,
   );
 });
 
@@ -630,7 +639,7 @@ for (const localFailure of ['missing', 'error-response', 'throw']) {
           deadline = setTimeout(() => reject(new Error('cloud-preferred POST was retried after its deadline')), 4000);
         }),
       ]);
-      assert.equal(response.status, { missing: 404, 'error-response': 503, throw: 502 }[localFailure]);
+      assert.equal(response.status, { missing: 504, 'error-response': 503, throw: 502 }[localFailure]);
       assert.equal(cloudCalls, 1, 'a POST may already have applied its side effect before the cloud response stalls');
     } finally {
       clearTimeout(deadline);
@@ -2956,6 +2965,143 @@ test('validates OLLAMA_API_URL via /api/local-validate-secret (reachable endpoin
   }
 });
 
+test('desktop Settings can save a new private Ollama URL without a live probe', async (t) => {
+  const localApi = await setupApiDir({});
+  const previousMode = process.env.LOCAL_API_MODE;
+  process.env.LOCAL_API_MODE = 'tauri-sidecar';
+  const request = http.request;
+  const host = '192.168.1.24';
+  t.mock.method(http, 'request', (options, ...args) => {
+    assert.notEqual(options.hostname, host, 'unconfigured private origins are not probed');
+    return request(options, ...args);
+  });
+  const app = await createLocalApiServer({ port: 0, apiDir: localApi.apiDir });
+  try {
+    const { port } = await app.start();
+    const response = await authFetch(`http://127.0.0.1:${port}/api/local-validate-secret`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: 'OLLAMA_API_URL', value: `http://${host}:11434` }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), {
+      valid: true,
+      message: 'Private Ollama URL accepted for configuration without a connection check',
+    });
+  } finally {
+    if (previousMode === undefined) delete process.env.LOCAL_API_MODE;
+    else process.env.LOCAL_API_MODE = previousMode;
+    await app.close();
+    await localApi.cleanup();
+  }
+});
+
+test('desktop Settings accepts Tailscale and system-resolved LAN Ollama hosts without a probe', async (t) => {
+  const localApi = await setupApiDir({});
+  const previousMode = process.env.LOCAL_API_MODE;
+  process.env.LOCAL_API_MODE = 'tauri-sidecar';
+  // Public DNS cannot see mDNS or /etc/hosts names; the system resolver can.
+  const systemHosts = new Map([
+    ['ollama-box.local', [{ address: '192.168.1.30', family: 4 }]],
+    ['metadata.local', [{ address: '169.254.169.254', family: 4 }]],
+  ]);
+  const notFound = async (hostname) => {
+    if (systemHosts.has(hostname)) throw Object.assign(new Error(`queryA ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' });
+    return [];
+  };
+  t.mock.method(dns, 'resolve4', notFound);
+  t.mock.method(dns, 'resolve6', notFound);
+  t.mock.method(dns, 'lookup', async (hostname) => {
+    const records = systemHosts.get(hostname);
+    if (!records) throw Object.assign(new Error(`getaddrinfo ENOTFOUND ${hostname}`), { code: 'ENOTFOUND' });
+    return records;
+  });
+  const request = http.request;
+  t.mock.method(http, 'request', (options, ...args) => {
+    assert.ok(
+      !['100.101.102.103', 'ollama-box.local', 'metadata.local', '192.168.1.30', '169.254.169.254'].includes(options?.hostname),
+      `no request to ${options?.hostname}`,
+    );
+    return request(options, ...args);
+  });
+  const app = await createLocalApiServer({ port: 0, apiDir: localApi.apiDir, logger: { log() { }, warn() { }, error() { } } });
+  try {
+    const { port } = await app.start();
+    const validate = async (value) => {
+      const response = await authFetch(`http://127.0.0.1:${port}/api/local-validate-secret`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key: 'OLLAMA_API_URL', value }),
+      });
+      return response.json();
+    };
+    for (const value of ['http://100.101.102.103:11434', 'http://ollama-box.local:11434']) {
+      assert.deepEqual(await validate(value), {
+        valid: true,
+        message: 'Private Ollama URL accepted for configuration without a connection check',
+      }, value);
+    }
+    const metadata = await validate('http://metadata.local');
+    assert.equal(metadata.valid, false);
+    assert.match(metadata.message, /^Ollama URL blocked: /);
+  } finally {
+    if (previousMode === undefined) delete process.env.LOCAL_API_MODE;
+    else process.env.LOCAL_API_MODE = previousMode;
+    await app.close();
+    await localApi.cleanup();
+  }
+});
+
+test('secret validation refuses private relay and Ollama targets before any request', async (t) => {
+  const localApi = await setupApiDir({});
+  const previousMode = process.env.LOCAL_API_MODE;
+  delete process.env.LOCAL_API_MODE;
+  const blockedHosts = new Set(['169.254.169.254', '10.0.0.5', '100.64.1.2']);
+  const request = http.request;
+  t.mock.method(http, 'request', (options, ...args) => {
+    assert.ok(!blockedHosts.has(options?.hostname), `no request to ${options?.hostname}`);
+    return request(options, ...args);
+  });
+  const app = await createLocalApiServer({
+    port: 0,
+    apiDir: localApi.apiDir,
+    logger: { log() { }, warn() { }, error() { } },
+  });
+  try {
+    const { port } = await app.start();
+    const validate = async (key, value) => {
+      const response = await authFetch(`http://127.0.0.1:${port}/api/local-validate-secret`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ key, value }),
+      });
+      return response.json();
+    };
+    for (const [key, value] of [
+      ['WS_RELAY_URL', 'ws://169.254.169.254'],
+      ['VITE_WS_RELAY_URL', 'wss://10.0.0.5'],
+      ['VITE_OPENSKY_RELAY_URL', 'http://169.254.169.254/latest/meta-data'],
+    ]) {
+      const body = await validate(key, value);
+      assert.equal(body.valid, false, `${key}=${value}`);
+      assert.match(body.message, /^Relay URL blocked: /);
+    }
+    for (const value of ['http://169.254.169.254', 'http://10.0.0.5:11434', 'http://100.64.1.2:11434']) {
+      const body = await validate('OLLAMA_API_URL', value);
+      assert.equal(body.valid, false, value);
+      assert.match(body.message, /^Ollama URL blocked: /);
+    }
+    const withCredentials = await validate('OLLAMA_API_URL', 'http://user:pass@127.0.0.1:11434');
+    assert.equal(withCredentials.valid, false);
+    assert.equal(withCredentials.message, 'URLs with credentials are not allowed');
+  } finally {
+    if (previousMode === undefined) delete process.env.LOCAL_API_MODE;
+    else process.env.LOCAL_API_MODE = previousMode;
+    await app.close();
+    await localApi.cleanup();
+  }
+});
+
 test('validates LM Studio style /v1 base URL via /api/local-validate-secret', async () => {
   const mockOpenAiCompatible = createServer((req, res) => {
     if (req.url === '/v1/models') {
@@ -4387,18 +4533,25 @@ test('service-status reports bound fallback port after EADDRINUSE recovery', asy
     res.writeHead(200, { 'content-type': 'text/plain' });
     res.end('occupied');
   });
-  await listen(blocker, '127.0.0.1', 46123);
+  // Bind an OS-assigned port instead of a hardcoded one in the ephemeral range
+  // so a concurrent test's listen(0) cannot collide with the blocker (#12067).
+  await listen(blocker, '127.0.0.1', 0);
+  const occupiedPort = blocker.address().port;
 
-  const localApi = await setupApiDir({});
-  const app = await createLocalApiServer({
-    port: 46123,
-    apiDir: localApi.apiDir,
-    logger: { log() { }, warn() { }, error() { } },
-  });
-  const { port } = await app.start();
-
+  let localApi;
+  let app;
+  let started = false;
+  let testError;
   try {
-    assert.notEqual(port, 46123);
+    localApi = await setupApiDir({});
+    app = await createLocalApiServer({
+      port: occupiedPort,
+      apiDir: localApi.apiDir,
+      logger: { log() { }, warn() { }, error() { } },
+    });
+    const { port } = await app.start();
+    started = true;
+    assert.notEqual(port, occupiedPort);
 
     const response = await authFetch(`http://127.0.0.1:${port}/api/service-status`);
     assert.equal(response.status, 200);
@@ -4407,12 +4560,21 @@ test('service-status reports bound fallback port after EADDRINUSE recovery', asy
     assert.equal(body.local.port, port);
     const localService = body.services.find((service) => service.id === 'local-api');
     assert.equal(localService.description, `Running on 127.0.0.1:${port}`);
+  } catch (error) {
+    testError = error;
+    throw error;
   } finally {
-    await app.close();
-    await localApi.cleanup();
-    await new Promise((resolve, reject) => {
-      blocker.close((error) => (error ? reject(error) : resolve()));
-    });
+    const results = await Promise.allSettled([
+      started ? app.close() : Promise.resolve(),
+      localApi ? localApi.cleanup() : Promise.resolve(),
+      new Promise((resolve, reject) => {
+        blocker.close((error) => (error ? reject(error) : resolve()));
+      }),
+    ]);
+    const cleanupFailure = results.find((result) => result.status === 'rejected');
+    if (!testError && cleanupFailure) {
+      throw cleanupFailure.reason;
+    }
   }
 });
 
@@ -4972,7 +5134,7 @@ test('ships the self-host relay path mirror with the sidecar', () => {
   assert.ok(config.bundle.resources.includes('../shared/selfhost-relay-paths.js'));
   assert.match(
     dockerfile,
-    /COPY --from=builder \/app\/shared\/selfhost-relay-paths\.js \.\/shared\/selfhost-relay-paths\.js/,
+    /COPY --from=builder (?:--\S+ )*\/app\/shared\/selfhost-relay-paths\.js \.\/shared\/selfhost-relay-paths\.js/,
   );
 });
 
@@ -5154,6 +5316,19 @@ test('selfhost-key: a malformed key is refused with no cloud call; a repeated in
     assert.equal((await postSelfHostKey(port, SELFHOST_INVALID_KEY)).json.status, 'invalid');
     assert.equal((await postSelfHostKey(port, SELFHOST_INVALID_KEY)).json.status, 'invalid');
     assert.equal(cloud.statusCalls.length, 1);
+  });
+});
+
+test('selfhost-key: a body over the 4096-byte cap is refused with no cloud call', async () => {
+  await withSelfHostSidecar(async ({ cloud, port }) => {
+    const response = await selfHostRequest(port, '/api/selfhost-key', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Sec-Fetch-Site': 'same-origin' },
+      body: { key: SELFHOST_ACTIVE_KEY, padding: 'x'.repeat(5000) },
+    });
+    assert.equal(response.status, 400);
+    assert.equal(response.json.status, 'invalid');
+    assert.equal(cloud.statusCalls.length, 0);
   });
 });
 
@@ -5882,4 +6057,369 @@ test('cloud fallback logs a timestamp, duration and upstream load for each faile
     await app.close();
     await localApi.cleanup();
   }
+});
+
+test('desktop cloud fallback streams /api/chat-analyst SSE past the headers deadline and forwards user bearer', async () => {
+  assert.ok(
+    __testing__.getCloudPreferredTimeoutMs('/api/chat-analyst') >= 30_000,
+    '/api/chat-analyst must have a >=30s headers timeout instead of the 3s default',
+  );
+  assert.ok(
+    __testing__.getCloudPreferredTimeoutMs('/api/widget-agent') >= 30_000,
+    '/api/widget-agent must have a >=30s headers timeout instead of the 3s default',
+  );
+  assert.equal(__testing__.isCloudPreferred('/api/chat-analyst'), true);
+
+  let releaseSecond;
+  const secondReleased = new Promise((resolve) => { releaseSecond = resolve; });
+  let capturedAuth = null;
+  let capturedBody = '';
+  const remote = createServer((req, res) => {
+    if (answerSessionMint(req, res)) return;
+    capturedAuth = req.headers.authorization;
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', async () => {
+      capturedBody = Buffer.concat(chunks).toString('utf8');
+      res.writeHead(200, {
+        'content-type': 'text/event-stream',
+        'cache-control': 'no-cache, no-store',
+        'x-accel-buffering': 'no',
+      });
+      res.write('data: {"meta":{"sources":["Brief"],"degraded":false}}\n\n');
+      await secondReleased;
+      await sleep(250);
+      res.write('data: {"delta":"Cyber answer"}\n\ndata: {"done":true}\n\n');
+      res.end();
+    });
+  });
+  const remotePort = await listen(remote);
+  const localApi = await setupApiDir({});
+  const app = await createLocalApiServer({
+    port: 0,
+    apiDir: localApi.apiDir,
+    remoteBase: `http://127.0.0.1:${remotePort}`,
+    cloudFallback: 'true',
+    allowPrivateRemoteBase: true,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const { port } = await app.start();
+  __testing__.setCloudFallbackTimeoutOverrideMs(150);
+  try {
+    const payload = JSON.stringify({ query: 'Give me 10 companies that will benefit from cyber' });
+    const result = await new Promise((resolve, reject) => {
+      const req = httpRequest({
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/chat-analyst',
+        method: 'POST',
+        headers: {
+          'X-WorldMonitor-Local-Token': TEST_LOCAL_API_TOKEN,
+          'X-WorldMonitor-User-Authorization': 'Bearer desktop.pro.jwt',
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(payload)),
+        },
+      }, (res) => {
+        let text = '';
+        let sawFirstBeforeRelease = false;
+        const guard = setTimeout(() => reject(new Error('first SSE chunk never arrived before timeout')), 3000);
+        res.on('data', (chunk) => {
+          text += chunk.toString('utf8');
+          if (text.includes('"meta"') && !text.includes('"done"') && !sawFirstBeforeRelease) {
+            sawFirstBeforeRelease = true;
+            clearTimeout(guard);
+            releaseSecond();
+          }
+        });
+        res.on('end', () => {
+          clearTimeout(guard);
+          resolve({ status: res.statusCode, headers: res.headers, text, sawFirstBeforeRelease });
+        });
+        res.on('error', reject);
+      });
+      req.on('error', reject);
+      req.write(payload);
+      req.end();
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.sawFirstBeforeRelease, true, 'SSE must stream incrementally instead of buffering');
+    assert.equal(result.headers['content-type'], 'text/event-stream');
+    assert.match(result.text, /"delta":"Cyber answer"/);
+    assert.match(result.text, /"done":true/);
+    assert.equal(capturedAuth, 'Bearer desktop.pro.jwt');
+    assert.equal(capturedBody, payload);
+  } finally {
+    __testing__.resetSelfHostTimings();
+    remote.closeAllConnections();
+    await new Promise(resolve => remote.close(resolve));
+    await app.close();
+    await localApi.cleanup();
+  }
+});
+
+test('desktop cloud fallback returns 504 on timeout and 502 on disconnect for cloud-only routes instead of 404', async () => {
+  for (const mode of ['timeout', 'disconnect']) {
+    const remote = createServer((req, res) => {
+      if (answerSessionMint(req, res)) return;
+      if (mode === 'disconnect') req.socket.destroy();
+      // mode === 'timeout': intentionally never answer
+    });
+    const remotePort = await listen(remote);
+    const localApi = await setupApiDir({});
+    const app = await createLocalApiServer({
+      port: 0,
+      apiDir: localApi.apiDir,
+      remoteBase: `http://127.0.0.1:${remotePort}`,
+      cloudFallback: 'true',
+      allowPrivateRemoteBase: true,
+      logger: { log() {}, warn() {}, error() {} },
+    });
+    const { port } = await app.start();
+    __testing__.setCloudFallbackTimeoutOverrideMs(120);
+    try {
+      const response = await authFetch(`http://127.0.0.1:${port}/api/chat-analyst`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ query: 'test' }),
+      });
+      assert.equal(response.status, mode === 'timeout' ? 504 : 502, `mode=${mode} must not return bogus 404`);
+      assert.equal(response.headers.get('cache-control'), 'no-store');
+    } finally {
+      __testing__.resetSelfHostTimings();
+      remote.closeAllConnections();
+      await new Promise(resolve => remote.close(resolve));
+      await app.close();
+      await localApi.cleanup();
+    }
+  }
+});
+
+test('desktop buffered slow cloud routes raise the socket idle timeout alongside their outer deadline', async () => {
+  let delayMs = 160;
+  const remote = createServer((req, res) => {
+    if (answerSessionMint(req, res)) return;
+    const timer = setTimeout(() => {
+      if (res.writableEnded || res.destroyed) return;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, waitedMs: delayMs }));
+    }, delayMs);
+    req.on('close', () => clearTimeout(timer));
+  });
+  const remotePort = await listen(remote);
+  const localApi = await setupApiDir({});
+  const app = await createLocalApiServer({
+    port: 0,
+    apiDir: localApi.apiDir,
+    remoteBase: `http://127.0.0.1:${remotePort}`,
+    cloudFallback: 'true',
+    allowPrivateRemoteBase: true,
+    logger: { log() {}, warn() {}, error() {} },
+  });
+  const { port } = await app.start();
+  __testing__.setUpstreamIdleTimeoutMs(60);
+  __testing__.setCloudFallbackTimeoutOverrideMs(350);
+  const postMcpProxy = () => new Promise((resolve, reject) => {
+    const payload = JSON.stringify({ jsonrpc: '2.0', method: 'ping' });
+    const req = httpRequest({
+      hostname: '127.0.0.1',
+      port,
+      path: '/api/mcp-proxy',
+      method: 'POST',
+      headers: {
+        'X-WorldMonitor-Local-Token': TEST_LOCAL_API_TOKEN,
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(payload)),
+      },
+    }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode, headers: res.headers, json: JSON.parse(text) });
+      });
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
+  });
+  try {
+    // 160ms exceeds the 60ms generic socket idle timeout, but is within the
+    // 350ms per-route outer deadline -> must succeed rather than aborting at 60ms.
+    const okRes = await postMcpProxy();
+    assert.equal(okRes.status, 200);
+    assert.deepEqual(okRes.json, { ok: true, waitedMs: 160 });
+
+    // 600ms exceeds the 350ms outer deadline -> must time out with 504.
+    delayMs = 600;
+    const timedOutRes = await postMcpProxy();
+    assert.equal(timedOutRes.status, 504);
+    assert.equal(timedOutRes.headers['cache-control'], 'no-store');
+  } finally {
+    __testing__.setUpstreamIdleTimeoutMs(12000);
+    __testing__.resetSelfHostTimings();
+    remote.closeAllConnections();
+    await new Promise(resolve => remote.close(resolve));
+    await app.close();
+    await localApi.cleanup();
+  }
+});
+
+// The desktop shell learns the sidecar's port from a signed line on the
+// stdout pipe it owns, never from a file in the shared logs directory that
+// any process of the same OS user could write first.
+test('desktop sidecar reports its bound port on stdout with a token-keyed proof, not in a port file', {
+  timeout: 30_000,
+}, async () => {
+  const { spawn } = await import('node:child_process');
+  const { createHmac } = await import('node:crypto');
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'wm-sidecar-port-line-'));
+  const plantedPortFile = path.join(tmp, 'sidecar.port');
+  await writeFile(plantedPortFile, '47999\n');
+  const token = `port-line-token-${process.pid}-${Date.now()}`;
+  const nonce = `port-line-nonce-${process.pid}-${Date.now()}`;
+  const env = { ...process.env };
+  for (const key of ['LOCAL_API_TOKEN', 'LOCAL_API_PORT_FILE', 'NODE_OPTIONS', 'WS_RELAY_URL']) delete env[key];
+  Object.assign(env, {
+    LOCAL_API_TOKEN: token,
+    LOCAL_API_PORT_NONCE: nonce,
+    // The variable older sidecars wrote their port to: the new one must ignore it.
+    LOCAL_API_PORT_FILE: plantedPortFile,
+    LOCAL_API_PORT: '0',
+    LOCAL_API_RESOURCE_DIR: fileURLToPath(new URL('../..', import.meta.url)),
+    LOCAL_API_DATA_DIR: tmp,
+    LOCAL_API_MODE: 'tauri-sidecar',
+  });
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./local-api-server.mjs', import.meta.url))], {
+    env,
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  try {
+    let match = null;
+    for (let i = 0; i < 300 && !match; i += 1) {
+      match = /^WM_LOCAL_API_PORT=(\d+) ([0-9a-f]{64})$/m.exec(stdout);
+      if (!match) await sleep(50);
+    }
+    assert.ok(match, `sidecar never reported its port on stdout; stdout: ${stdout} stderr: ${stderr}`);
+    const port = Number(match[1]);
+    assert.equal(
+      match[2],
+      createHmac('sha256', token).update(`worldmonitor-sidecar-port:${nonce}:${port}`).digest('hex'),
+    );
+    assert.equal(readFileSync(plantedPortFile, 'utf8'), '47999\n', 'the sidecar must not use a port file');
+
+    // Plain http.get: this test process patches fetch with the sidecar's SSRF
+    // guard, which only trusts ports of sidecars started in-process.
+    const status = await new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port, path: '/api/local-status', headers: { Authorization: `Bearer ${token}` } }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on('error', reject);
+    });
+    assert.equal(status, 200, 'the reported port must be the token-holding sidecar');
+  } finally {
+    child.kill();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+// The desktop shell hands LOCAL_API_TOKEN and keychain secrets to the sidecar
+// over stdin, not the environment: any process of the same OS user can read
+// another process's environment (`ps eww`, /proc/<pid>/environ), which would
+// skip the macOS keychain prompt.
+async function readProcessEnvironment(pid) {
+  if (process.platform === 'linux') {
+    return readFileSync(`/proc/${pid}/environ`, 'utf8').replace(/\0/g, '\n');
+  }
+  const { execFileSync } = await import('node:child_process');
+  return execFileSync('ps', ['eww', '-o', 'command=', '-p', String(pid)], { encoding: 'utf8' });
+}
+
+test('desktop sidecar takes its token and secrets from stdin and keeps them out of its process environment', {
+  skip: process.platform === 'win32' ? 'no portable way to read another process environment block' : false,
+  timeout: 30_000,
+}, async () => {
+  const { spawn } = await import('node:child_process');
+  const { createHmac } = await import('node:crypto');
+  const tmp = await mkdtemp(path.join(os.tmpdir(), 'wm-sidecar-stdin-'));
+  const token = `stdin-token-${process.pid}-${Date.now()}`;
+  const secret = `stdin-secret-${process.pid}-${Date.now()}`;
+  const nonce = `stdin-nonce-${process.pid}-${Date.now()}`;
+  const env = { ...process.env };
+  for (const key of ['LOCAL_API_TOKEN', 'LOCAL_API_PORT_FILE', 'WORLDMONITOR_API_KEY', 'NODE_OPTIONS', 'WS_RELAY_URL']) delete env[key];
+  Object.assign(env, {
+    LOCAL_API_BOOTSTRAP_STDIN: '1',
+    LOCAL_API_PORT_NONCE: nonce,
+    LOCAL_API_PORT: '0',
+    LOCAL_API_RESOURCE_DIR: fileURLToPath(new URL('../..', import.meta.url)),
+    LOCAL_API_DATA_DIR: tmp,
+    LOCAL_API_MODE: 'tauri-sidecar',
+  });
+  const child = spawn(process.execPath, [fileURLToPath(new URL('./local-api-server.mjs', import.meta.url))], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe'],
+  });
+  let stdout = '';
+  let stderr = '';
+  child.stdout.on('data', (chunk) => { stdout += chunk; });
+  child.stderr.on('data', (chunk) => { stderr += chunk; });
+  try {
+    child.stdin.end(JSON.stringify({ LOCAL_API_TOKEN: token, WORLDMONITOR_API_KEY: secret }));
+    let match = null;
+    for (let i = 0; i < 300 && !match; i += 1) {
+      match = /^WM_LOCAL_API_PORT=(\d+) ([0-9a-f]{64})$/m.exec(stdout);
+      if (!match) await sleep(50);
+    }
+    assert.ok(match, `sidecar never reported its port on stdout; stdout: ${stdout} stderr: ${stderr}`);
+    const port = Number(match[1]);
+    // The port proof is keyed by the token, so the stdin bootstrap must be
+    // applied before the sidecar reports its port.
+    assert.equal(
+      match[2],
+      createHmac('sha256', token).update(`worldmonitor-sidecar-port:${nonce}:${port}`).digest('hex'),
+    );
+
+    // Plain http.get: this test process patches fetch with the sidecar's SSRF
+    // guard, which only trusts ports of sidecars started in-process.
+    const statusOf = (headers) => new Promise((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port, path: '/api/local-status', headers }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      }).on('error', reject);
+    });
+    assert.equal(await statusOf({ Authorization: `Bearer ${token}` }), 200, 'the stdin token must authenticate requests');
+    assert.equal(await statusOf({}), 401);
+
+    const processEnv = await readProcessEnvironment(child.pid);
+    assert.ok(processEnv.includes('LOCAL_API_MODE=tauri-sidecar'), 'env reader must see the sidecar environment');
+    assert.ok(!processEnv.includes(token), 'LOCAL_API_TOKEN leaked into the process environment');
+    assert.ok(!processEnv.includes(secret), 'keychain secret leaked into the process environment');
+  } finally {
+    child.kill();
+    await rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test('stdin bootstrap accepts only a JSON object of env-style keys with string values', async () => {
+  const { readStdinBootstrap, applyStdinBootstrap } = __testing__;
+  const { Readable: ReadableStream } = await import('node:stream');
+  const read = (text, opts) => readStdinBootstrap(ReadableStream.from([Buffer.from(text)]), opts);
+
+  assert.deepEqual(await read('{"LOCAL_API_TOKEN":"t","FRED_API_KEY":"f"}'), { LOCAL_API_TOKEN: 't', FRED_API_KEY: 'f' });
+  await assert.rejects(read('not json'), /JSON/);
+  await assert.rejects(read('[]'), /object/);
+  await assert.rejects(read('{"lower":"x"}'), /key/);
+  await assert.rejects(read('{"__proto__":"x"}'), /key/);
+  await assert.rejects(read('{"FRED_API_KEY":1}'), /string/);
+  await assert.rejects(read('{}'), /LOCAL_API_TOKEN/);
+  await assert.rejects(read(`{"LOCAL_API_TOKEN":"${'x'.repeat(100)}"}`, { maxBytes: 50 }), /too large/);
+  await assert.rejects(readStdinBootstrap(new ReadableStream({ read() {} }), { timeoutMs: 20 }), /timed out/);
+
+  const env = { KEEP: '1' };
+  applyStdinBootstrap({ LOCAL_API_TOKEN: 't', FRED_API_KEY: 'f' }, env);
+  assert.deepEqual(env, { KEEP: '1', LOCAL_API_TOKEN: 't', FRED_API_KEY: 'f' });
 });

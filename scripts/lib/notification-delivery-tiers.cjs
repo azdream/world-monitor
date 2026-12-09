@@ -16,7 +16,7 @@
  *    events, a member country of its region). A rule with no countries gets
  *    none, and an event with no resolvable country goes nowhere.
  *  - opt_in: the type's own scope decides (tickers, chokepoints, watched
- *    sites, reservoirs); country scope does not apply.
+ *    sites, reservoirs, intelligence findings); country scope does not apply.
  *
  * An event type missing from the table is local, so a new publisher cannot
  * broadcast worldwide by default; tests/notification-delivery-tiers.test.mjs
@@ -33,6 +33,10 @@ const TIER_OPT_IN = 'opt_in';
 // realtime gate in notification-relay.cjs): single-country news at or above it
 // still reaches everyone.
 const NEWS_GLOBAL_IMPORTANCE_SCORE = 82;
+// The realtime bar for a local news story on a rule scoped to its country
+// (#10977): a single tier-1 to tier-3 critical copy (88, 83, 78) clears it,
+// a lone tier-4 copy (73) needs corroboration.
+const { LOCAL_CRITICAL_IMPORTANCE_SCORE: NEWS_LOCAL_IMPORTANCE_SCORE } = require('./news-story-key.cjs');
 
 const EVENT_TIERS = Object.freeze({
   shipping_stress: TIER_GLOBAL,
@@ -58,6 +62,8 @@ const EVENT_TIERS = Object.freeze({
   orbital_imaging_window: TIER_OPT_IN,
   orbital_site_change: TIER_OPT_IN,
   reservoir_level_alert: TIER_OPT_IN,
+  intelligence_finding: TIER_OPT_IN,
+  investigation_tripwire_triggered: TIER_OPT_IN,
 });
 
 // Template-literal types (china-decision-alerts.mjs `china_${domain}_decision_signal`).
@@ -103,6 +109,7 @@ module.exports = {
   TIER_LOCAL,
   TIER_OPT_IN,
   NEWS_GLOBAL_IMPORTANCE_SCORE,
+  NEWS_LOCAL_IMPORTANCE_SCORE,
   EVENT_TIERS,
   hasExplicitTier,
   resolveDeliveryTier,

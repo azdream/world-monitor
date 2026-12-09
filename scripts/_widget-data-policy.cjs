@@ -163,7 +163,6 @@ const RPCS = [
   { path: "/api/economic/v1/get-oil-inventories", group: "Energy & Commodities", params: "", holds: "US crude, SPR and gas stocks (8 weekly points each), EU gas storage, IEA stocks, refinery data" },
   { path: "/api/intelligence/v1/get-country-energy-profile", group: "Energy & Commodities", params: "country_code (ISO2, required)", holds: "Energy mix shares (coal, gas, oil, nuclear, renewables), import share, gas storage, power price" },
   { path: "/api/intelligence/v1/get-country-port-activity", group: "Energy & Commodities", params: "country_code (ISO2, required)", holds: "A country's ports: tanker calls in 30 days, trend %, import/export tanker DWT, anomaly flag" },
-  { path: "/api/intelligence/v1/compute-energy-shock", group: "Energy & Commodities", params: "country_code (ISO2), chokepoint_id (e.g. hormuz), disruption_pct (0-100), fuel_mode (oil|gas|both)", holds: "Modelled supply shortfall if a chokepoint is disrupted: crude loss kb/d, product deficits, cover days" },
   { path: "/api/conflict/v1/list-acled-events", group: "Conflict & Security", params: "country (ISO2), start, end (epoch ms)", holds: "ACLED conflict events: event type, country, location, date, fatalities" },
   { path: "/api/conflict/v1/list-ucdp-events", group: "Conflict & Security", params: "country (ISO2)", holds: "~2,300 UCDP conflict events (vs 150 in ucdpEvents): date, country, sides, deaths, violence type" },
   { path: "/api/conflict/v1/get-humanitarian-summary", group: "Conflict & Security", params: "country_code (ISO2, required)", holds: "Country conflict summary: event count, political violence events, fatalities, demonstrations, period" },
@@ -186,7 +185,6 @@ const RPCS = [
   { path: "/api/supply-chain/v1/get-chokepoint-history", group: "Trade & Supply Chain", params: "chokepointId (required, id from chokepoints, e.g. suez)", holds: "Daily vessel transits for one chokepoint by type (tanker, container, bulk…), ~180 days" },
   { path: "/api/maritime/v1/list-navigational-warnings", group: "Trade & Supply Chain", params: "area (optional, e.g. NAVAREA IV)", holds: "NGA maritime navigational warnings: title, text, area, issue and expiry time, authority" },
   { path: "/api/trade/v1/get-trade-flows", group: "Trade & Supply Chain", params: "reporting_country (UN M49 3-digit, default 840 US), partner_country (only 000 World), years (0-30)", holds: "Annual merchandise exports and imports USD (WTO) vs World, with y/y change %" },
-  { path: "/api/trade/v1/get-monthly-sitc-trade", group: "Trade & Supply Chain", params: "country (ISO2, only MY), sections (0-9 or overall; 0 food, 4 oils & fats), months (1-480, default 60)", holds: "Malaysia monthly exports and imports in whole MYR by SITC section since 1990 (DOSM), with unit value and volume indices since 2015" },
   { path: "/api/trade/v1/get-trade-restrictions", group: "Trade & Supply Chain", params: "limit (max 100)", holds: "WTO quantitative trade restrictions: reporting/affected country, sector, measure, status, date" },
   { path: "/api/trade/v1/get-trade-barriers", group: "Trade & Supply Chain", params: "limit (max 100)", holds: "WTO SPS/TBT barrier notifications: notifying country, title, measure type, product, date" },
   { path: "/api/consumer-prices/v1/get-consumer-price-basket-series", group: "Cost of Living", params: "range (7d|30d|90d); UAE only (market_code ae)", holds: "UAE essentials and value basket index: daily points over 7, 30 or 90 days" },
@@ -230,6 +228,7 @@ const EXCLUDED_RPC_ROUTES = {
   '/api/pharma/v1/list-drug-pipeline': 'Decision windows are heuristic estimates and approvals cover CDER only; both need the panel notes, so use the Drug Pipeline panel',
   '/api/cyber/v1/get-network-info': 'Opt-in passive lookup for an arbitrary public IP; requires provider authorization and attribution in the Cyber Threat popup',
   '/api/maritime/v1/list-ukmto-incidents': 'Publisher claims requiring source attribution and freshness; use the UKMTO panel',
+  '/api/supply-chain/v1/get-hormuz-monitor': 'Hormuz bypass and Gulf of Oman STS overlay requiring CC BY 4.0 attribution; use the Hormuz Tracker panel or Energy Atlas map',
   "/api/displacement/v1/get-cross-border-movements": "Requires source attribution and per-source freshness; use the cross-border displacement panel",
   "/api/intelligence/v1/get-country-history": "Daily archive is planned and activation-gated; use the country history panel after activation",
   "/api/intelligence/v1/get-country-signal-observations": "Requires an authenticated country panel; unavailable to the anonymous widget session",
@@ -300,10 +299,16 @@ const EXCLUDED_RPC_ROUTES = {
   "/api/infrastructure/v1/list-internet-outages": "Same data as bootstrap key outages",
   "/api/infrastructure/v1/list-internet-traffic-anomalies": "Same data as bootstrap key trafficAnomalies",
   "/api/infrastructure/v1/list-service-statuses": "Same data as bootstrap key serviceStatuses",
+  "/api/investigations/v1/get-investigation": "Living investigations dossier route (War Room surface)",
+  "/api/investigations/v1/get-investigation-user-state": "Pro-only account-private War Room state (401 for anonymous widget session)",
+  "/api/investigations/v1/get-sensor-health": "Living investigations sensor health telemetry (internal/War Room only)",
+  "/api/investigations/v1/list-investigations": "Living investigations index route (War Room surface)",
+  "/api/investigations/v1/list-zero-day-sensors": "Living investigations sensor telemetry list (internal/War Room only)",
   "/api/infrastructure/v1/list-temporal-anomalies": "Same data as internal temporalAnomalies key; usually empty",
   "/api/infrastructure/v1/reverse-geocode": "Utility: lat/lon to country lookup",
   "/api/infrastructure/v1/search-place": "Utility: place name to coordinates lookup for the satellite pass search",
   "/api/intelligence/v1/classify-event": "Pro-only (401 for the anonymous widget session)",
+  "/api/intelligence/v1/compute-energy-shock": "Pro-only (401 for the anonymous widget session)",
   "/api/intelligence/v1/get-china-decision-signals": "Same data as bootstrap key chinaDecisionSignals",
   "/api/intelligence/v1/get-country-coverage": "Pro-only (401 for the anonymous widget session)",
   "/api/intelligence/v1/get-country-intel-brief": "Pro-only (401 for the anonymous widget session)",
@@ -330,7 +335,7 @@ const EXCLUDED_RPC_ROUTES = {
   "/api/market/v1/get-sector-summary": "Same data as bootstrap key sectors (period param ignored)",
   "/api/market/v1/get-stock-analysis-history": "Pro-only (401 for the anonymous widget session)",
   "/api/market/v1/list-ai-tokens": "Same data as bootstrap key aiTokens",
-  "/api/market/v1/list-commodity-quotes": "Same data as bootstrap key commodityQuotes",
+  "/api/market/v1/list-commodity-quotes": "Same quotes as bootstrap key commodityQuotes (uncapped 5-minute intraday sparklines; bootstrap caps sparklines at 96 points)",
   "/api/market/v1/list-crypto-sectors": "Same data as bootstrap key cryptoSectors",
   "/api/market/v1/list-defi-tokens": "Same data as bootstrap key defiTokens",
   "/api/market/v1/list-etf-flows": "Same data as bootstrap key etfFlows",
@@ -400,6 +405,7 @@ const EXCLUDED_RPC_ROUTES = {
   "/api/trade/v1/get-tariff-trends": "Pro-only (401 for the anonymous widget session)",
   "/api/trade/v1/get-bilateral-tariff": "Pro-only (401 for the anonymous widget session)",
   "/api/trade/v1/get-us-import-duty": "Pro-only (401 for the anonymous widget session)",
+  "/api/trade/v1/get-monthly-sitc-trade": "Pro-only (401 for the anonymous widget session)",
   "/api/trade/v1/list-comtrade-flows": "Pro-only (401 for the anonymous widget session)",
   "/api/unrest/v1/list-unrest-events": "Same data as bootstrap key unrestEvents",
   "/api/v2/shipping/route-intelligence": "Pro-only (401 for the anonymous widget session)",
@@ -422,7 +428,7 @@ const byGroup = (entries, line) => GROUPS
 const WIDGET_DATA_CATALOG = `## Option 1 — Bootstrap (pre-seeded, instant, matches dashboard panels exactly)
 Use: /api/bootstrap?keys=<key> (comma-separate several keys) — response shape: { data: { <key>: <array or object> } }
 PREFER this over RPCs whenever a key matches the user's topic.
-Quote keys (marketQuotes, commodityQuotes, cryptoQuotes, gulfQuotes) hold the current price, change % and a sparkline of recent prices with no dates; its interval varies by source (today's intraday ticks or the last few daily closes), so it is not a dated history; for dated daily closes use /api/market/v1/get-price-history (not crypto). commodityQuotes also carries sparklineStartAt, the first bar's time, and sparklineIntervalSeconds: 300 for the last 24 hours in 5-minute bars, 86400 for daily closes. Add params.symbols (comma-separated) to return only those quotes. commodityQuotes symbols: GC=F gold, SI=F silver, HG=F copper, PL=F platinum, PA=F palladium, CL=F WTI, BZ=F Brent, NG=F natural gas, TTF=F EU gas, ZW=F wheat, ZC=F corn, KC=F coffee, plus FX pairs such as EURUSD=X and USDJPY=X.
+Quote keys (marketQuotes, commodityQuotes, cryptoQuotes, gulfQuotes) hold the current price, change % and a sparkline of recent prices with no dates; its interval varies by source (today's intraday ticks or the last few daily closes), so it is not a dated history; for dated daily closes use /api/market/v1/get-price-history (not crypto). commodityQuotes also carries sparklineStartAt, the first bar's time, and sparklineIntervalSeconds: on /api/bootstrap intraday sparklines are capped at up to 96 points with sparklineIntervalSeconds scaled accordingly (e.g. 900 for 15-minute bars over 24 hours, 300 or 600 for shorter sessions, 86400 for daily closes). Add params.symbols (comma-separated) to return only those quotes. commodityQuotes symbols: GC=F gold, SI=F silver, HG=F copper, PL=F platinum, PA=F palladium, CL=F WTI, BZ=F Brent, NG=F natural gas, TTF=F EU gas, ZW=F wheat, ZC=F corn, KC=F coffee, plus FX pairs such as EURUSD=X and USDJPY=X.
 
 ${byGroup(BOOTSTRAP, entry => `- ${entry.key}: ${entry.holds}`)}
 
