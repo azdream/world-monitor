@@ -37,6 +37,7 @@ const { TOOL_REGISTRY } = mcpTesting;
 //   - operational:         relay heartbeats and similar — visible via /api/health, not MCP.
 // -----------------------------------------------------------------------------
 const EXCLUDED_FROM_MCP = new Map([
+  ['pharma:drug-pipeline:v1', 'fork-only: Drug Pipeline panel dataset, served through the public PharmaService list-drug-pipeline RPC; no MCP tool consumes it yet.'],
   ['economic:national-debt-treasury:v1', 'operational: latest US Treasury Debt to the Penny record kept as the health probe for the daily re-anchor; the re-anchored figure is served through economic:national-debt:v1.'],
   ['readout:digest:last-run', 'operational: daily experiment readout digest heartbeat written by Convex dispatch/watchdog; exposed via /api/health and owner-only internal MCP, not public MCP.'],
   ['news:media-framing:v1:index', 'operational: seed index for framing health; get_media_perspective reads the per-subject framing labels through ListMediaPerspective.'],

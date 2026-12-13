@@ -49,6 +49,7 @@ export const DASHBOARD_PANEL_NAMES: Readonly<Record<string, readonly string[]>> 
   "disaster-correlation": ["Disaster Cascade"],
   "disease-outbreaks": ["Disease Outbreaks"],
   "displacement": ["Refugees and displacement","UNHCR Displacement"],
+  "drug-pipeline": ["Drug Pipeline"],
   "earnings-calendar": ["Earnings Calendar"],
   "economic": ["Macro Stress"],
   "economic-calendar": ["Economic Calendar"],

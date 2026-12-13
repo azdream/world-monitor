@@ -344,6 +344,7 @@ export const SCANNER_BUNDLE_EXCLUDED_OPERATIONS = Object.freeze({
   '/api/investigations/v1/vote-investigation': 'Budget: account-private War Room Signal-vs-Slop vote mutation would push the scanner bundle over its 950 KB cap. Served and documented in the InvestigationsService spec and YAML bundle.',
   '/api/investigations/v1/pin-investigation': 'Budget: account-private War Room workspace pin mutation would push the scanner bundle over its 950 KB cap. Served and documented in the InvestigationsService spec and YAML bundle.',
   '/api/investigations/v1/get-investigation-user-state': 'Budget: account-private War Room bootstrap user state read would push the scanner bundle over its 950 KB cap. Served and documented in the InvestigationsService spec and YAML bundle.',
+  '/api/pharma/v1/list-drug-pipeline': 'Budget: the Drug Pipeline panel dataset puts the scanner bundle 2,259 bytes over its cap. Served and documented in the PharmaService spec and YAML bundle.',
 });
 
 /**
